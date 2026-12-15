@@ -1,4 +1,4 @@
-"""Editorial orchestration: 3 creation modes, image review loop, Nano Banana/Flow prompts, approval guard."""
+"""Editorial orchestration: 3 creation modes, edit-lock protection, multimodal photos, sources."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .models import (
     EditorialMode,
     MediaRecord,
     MemoryScope,
+    PROTECTED_STATUSES,
     PostRecord,
     PostStatus,
     PostVersionRecord,
@@ -23,6 +24,7 @@ from .models import (
     classify_delivery_mode,
 )
 from .providers import (
+    ConfirmedNoChargeError,
     ImageProvider,
     SearchProvider,
     SpeechProvider,
@@ -86,7 +88,7 @@ class EditorialService:
             raise PermissionDeniedError("Только владелец канала может выполнять это действие.")
 
     def next_publish_slot(self, after: datetime | None = None) -> str:
-        """Compute next Tuesday/Friday 19:00 slot in configured timezone (ISO-8601)."""
+        """Compute next free Tuesday/Friday 19:00 slot in configured timezone (ISO-8601)."""
         tz = self.config.tz
         now = (after or datetime.now(tz)).astimezone(tz)
         taken = {
@@ -113,7 +115,10 @@ class EditorialService:
             if iso not in taken:
                 return iso
         fallback = (now + timedelta(days=1)).replace(
-            hour=self.config.publish_hour, minute=self.config.publish_minute, second=0, microsecond=0
+            hour=self.config.publish_hour,
+            minute=self.config.publish_minute,
+            second=0,
+            microsecond=0,
         )
         return fallback.isoformat()
 
@@ -125,7 +130,8 @@ class EditorialService:
         system_prompt: str,
         user_prompt: str,
         use_search: bool = False,
-    ) -> tuple[str, float, bool]:
+        image_bytes_list: list[bytes] | None = None,
+    ) -> tuple[str, float, bool, list[str]]:
         model = self.config.openai_text_model
         reservation = await self.budget.reserve(
             kind="search" if use_search else kind,
@@ -136,6 +142,10 @@ class EditorialService:
         try:
             if use_search:
                 res = await self.search_provider.research(system_prompt, user_prompt)
+            elif image_bytes_list:
+                res = await self.text_provider.generate(
+                    system_prompt, user_prompt, image_bytes_list=image_bytes_list
+                )
             else:
                 res = await self.text_provider.generate(system_prompt, user_prompt)
             self.budget.settle(
@@ -143,10 +153,19 @@ class EditorialService:
                 actual_usd=res.cost_usd,
                 input_tokens=res.input_tokens,
                 output_tokens=res.output_tokens,
+                is_estimated=res.is_estimated,
             )
-            return res.text, res.cost_usd, reservation.warning_triggered
+            sources = list(res.sources or [])
+            if post_id is not None and sources:
+                for src in sources:
+                    self.memory.add_source(src, post_id=post_id)
+            return res.text, res.cost_usd, reservation.warning_triggered, sources
+        except ConfirmedNoChargeError as exc:
+            self.budget.fail_no_charge(reservation.operation_id, str(exc))
+            raise
         except Exception as exc:
-            self.budget.fail(reservation.operation_id, str(exc), actual_usd=0.0)
+            # R09: Network timeout / 5xx / unknown error keeps conservative reserve!
+            self.budget.mark_unknown(reservation.operation_id, f"{type(exc).__name__}: {exc}")
             raise
 
     async def transcribe_voice(
@@ -161,10 +180,15 @@ class EditorialService:
         )
         try:
             res = await self.speech_provider.transcribe(audio_bytes)
-            self.budget.settle(reservation.operation_id, actual_usd=res.cost_usd)
+            self.budget.settle(
+                reservation.operation_id, actual_usd=res.cost_usd, is_estimated=res.is_estimated
+            )
             return res.text
+        except ConfirmedNoChargeError as exc:
+            self.budget.fail_no_charge(reservation.operation_id, str(exc))
+            raise
         except Exception as exc:
-            self.budget.fail(reservation.operation_id, str(exc), actual_usd=0.0)
+            self.budget.mark_unknown(reservation.operation_id, f"{type(exc).__name__}: {exc}")
             raise
 
     # ---- Mode A: Autonomous editorial ----
@@ -201,7 +225,7 @@ class EditorialService:
                 "Ориентируйся на длину 1200–1850 символов (не более 3800 символов), короткие абзацы, "
                 "практический вывод, вопрос читателям и 2–3 уместных хештега."
             )
-            draft_text, _cost, warn = await self._run_paid_text(
+            draft_text, _cost, warn, _sources = await self._run_paid_text(
                 kind="text",
                 post_id=post.id,
                 system_prompt=system_prompt,
@@ -245,7 +269,7 @@ class EditorialService:
             if topic_hint
             else "Подбери лучшую тему для ближайшего выпуска с учётом незавершённых линий канала."
         )
-        raw, _cost, warn = await self._run_paid_text(
+        raw, _cost, warn, sources = await self._run_paid_text(
             kind="text",
             post_id=None,
             system_prompt=system_prompt,
@@ -266,6 +290,8 @@ class EditorialService:
             target_channel=self.config.channel_id,
             verdict_question=question,
         )
+        for src in sources:
+            self.memory.add_source(src, post_id=post.id)
         return post, question, warn
 
     async def complete_verdict_post(
@@ -282,9 +308,12 @@ class EditorialService:
 
         async with self._lock_for(post_id):
             op_id = f"verdict-{uuid.uuid4().hex[:12]}"
-            if not self.db.start_operation(post_id, op_id, "verdict_draft"):
+            if not self.db.start_operation(
+                post_id, op_id, "verdict_draft", suspend_approval=True
+            ):
                 raise OperationBusyError("Операция уже выполняется для этого поста.")
             try:
+                base_vid = post.active_version_id
                 if author_comment and author_comment.strip():
                     self.memory.add_author_note(author_comment.strip(), post_id=post_id)
                     mode_note = (
@@ -309,7 +338,7 @@ class EditorialService:
                         "в спокойном инженерном стиле без выдуманного личного опыта."
                     )
                 ctx = self.memory.build_prompt_context(post_id=post_id)
-                text, _cost, warn = await self._run_paid_text(
+                text, _cost, warn, _sources = await self._run_paid_text(
                     kind="text",
                     post_id=post_id,
                     system_prompt=f"{mode_note}\n\n{ctx}",
@@ -323,6 +352,7 @@ class EditorialService:
                     mode=str(EditorialMode.VERDICT),
                     prompt_used=user_prompt,
                     new_status=str(PostStatus.AWAITING_APPROVAL),
+                    expected_base_version_id=base_vid,
                 )
                 updated = self.db.get_post(post_id)
                 assert updated is not None
@@ -330,7 +360,7 @@ class EditorialService:
             finally:
                 self.db.finish_operation(post_id, op_id)
 
-    # ---- Mode C: Author Initiative ----
+    # ---- Mode C: Author Initiative (supports photo without caption via multimodal input - R10!) ----
 
     async def create_initiative_post(
         self,
@@ -339,9 +369,14 @@ class EditorialService:
         user_media: list[tuple[str, str, str | None]] | None = None,
         target_channel: str | None = None,
     ) -> tuple[PostRecord, PostVersionRecord, bool]:
-        """Author sends voice/text/photo/video/link -> polished draft in channel style."""
+        """Author sends voice/text/photo/video/link -> polished draft; photos are visually analyzed."""
         self._require_owner(actor_tg_id)
-        topic = (raw_input.strip().splitlines()[0][:80] if raw_input.strip() else "Авторская заметка")
+        cleaned_input = (raw_input or "").strip()
+        topic = (
+            cleaned_input.splitlines()[0][:80]
+            if cleaned_input
+            else ("Фото-заметка автора" if user_media else "Авторская заметка")
+        )
         post = self.db.create_post(
             topic=topic,
             mode=str(EditorialMode.INITIATIVE),
@@ -349,6 +384,7 @@ class EditorialService:
             target_channel=target_channel or self.config.channel_id,
         )
         media_ids: list[int] = []
+        photo_bytes_for_model: list[bytes] = []
         for file_path, media_type, tg_file_id in user_media or []:
             src = "user_video" if media_type == "video" else "user_photo"
             m = self.db.add_media(
@@ -359,8 +395,13 @@ class EditorialService:
                 telegram_file_id=tg_file_id,
             )
             media_ids.append(m.id)
+            if media_type == "photo":
+                p = Path(file_path)
+                if p.is_file():
+                    photo_bytes_for_model.append(p.read_bytes())
 
-        self.memory.add_author_note(raw_input, post_id=post.id)
+        if cleaned_input:
+            self.memory.add_author_note(cleaned_input, post_id=post.id)
 
         op_id = f"init-{uuid.uuid4().hex[:12]}"
         if not self.db.start_operation(post.id, op_id, "initiative_draft"):
@@ -369,17 +410,27 @@ class EditorialService:
             ctx = self.memory.build_prompt_context(post_id=post.id)
             system_prompt = (
                 "Ты литературный редактор канала «25 лет стройки».\n"
-                "РЕЖИМ: Авторская инициатива. Преврати сырую заметку автора в цельный пост, "
-                "сохранив все реальные факты, интонацию и позицию автора. Ничего не выдумывай.\n\n"
+                "РЕЖИМ: Авторская инициатива. Преврати сырую заметку и/или приложенные фото автора "
+                "в цельный пост, сохранив реальные факты и интонацию автора. "
+                "Если автор прислал фото без подписи — внимательно проанализируй изображение, "
+                "опиши только видимые инженерные/строительные детали и не выдумывай скрытых фактов или дат.\n\n"
                 + ctx
             )
-            user_prompt = f"Исходная заметка автора:\n{raw_input.strip()}\n\nСобери готовый пост."
-            draft_text, _cost, warn = await self._run_paid_text(
+            if cleaned_input:
+                user_prompt = f"Исходная заметка автора:\n{cleaned_input}\n\nСобери готовый пост."
+            else:
+                user_prompt = (
+                    "Автор прислал фотографию без текстового комментария. "
+                    "Проанализируй приложенное фото и подготовь аккуратный черновик поста "
+                    "по видимым строительным деталям (без выдуманных фактов биографии)."
+                )
+            draft_text, _cost, warn, _sources = await self._run_paid_text(
                 kind="text",
                 post_id=post.id,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 use_search=False,
+                image_bytes_list=photo_bytes_for_model or None,
             )
             version = self.db.create_version(
                 post_id=post.id,
@@ -395,7 +446,7 @@ class EditorialService:
         finally:
             self.db.finish_operation(post.id, op_id)
 
-    # ---- Revisions & Author Media (invalidate prior approval!) ----
+    # ---- Revisions & Author Media (immediately suspend prior approval - R05!) ----
 
     async def revise_post_text(
         self,
@@ -403,21 +454,26 @@ class EditorialService:
         post_id: int,
         instruction: str,
     ) -> tuple[PostRecord, PostVersionRecord, MemoryScope, bool]:
-        """Apply text/voice instruction, record memory scope, create new unapproved version."""
+        """Suspend active approval immediately, revise text, verify base version, save new version."""
         self._require_owner(actor_tg_id)
         async with self._lock_for(post_id):
             post = self.db.get_post(post_id)
             if not post:
                 raise ValueError(f"Post {post_id} not found")
+            if PostStatus(post.status) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{post.status}")
             current = self.db.get_active_version(post_id)
             if not current:
                 raise ValueError("У поста ещё нет текста для правки.")
 
-            scope, _mem_id = self.memory.record_author_instruction(instruction, post_id=post_id)
             op_id = f"rev-{uuid.uuid4().hex[:12]}"
-            if not self.db.start_operation(post_id, op_id, "revise_text"):
+            # R05: Immediately suspend existing approval & lock post inside SQLite transaction!
+            if not self.db.start_operation(
+                post_id, op_id, "revise_text", suspend_approval=True
+            ):
                 raise OperationBusyError("Операция уже выполняется для этого поста.")
             try:
+                scope, _mem_id = self.memory.record_author_instruction(instruction, post_id=post_id)
                 ctx = self.memory.build_prompt_context(post_id=post_id)
                 system_prompt = (
                     "Ты редактор канала «25 лет стройки». Внеси правку автора в текущий текст, "
@@ -428,7 +484,7 @@ class EditorialService:
                     f"Правка автора: {instruction.strip()}\n\n"
                     "Верни только обновлённый полный текст поста."
                 )
-                revised, _cost, warn = await self._run_paid_text(
+                revised, _cost, warn, _sources = await self._run_paid_text(
                     kind="text",
                     post_id=post_id,
                     system_prompt=system_prompt,
@@ -442,6 +498,7 @@ class EditorialService:
                     mode=post.mode,
                     prompt_used=instruction,
                     new_status=str(PostStatus.AWAITING_APPROVAL),
+                    expected_base_version_id=current.id,
                 )
                 updated = self.db.get_post(post_id)
                 assert updated is not None
@@ -464,6 +521,8 @@ class EditorialService:
         current = self.db.get_active_version(post_id) if post else None
         if not post or not current:
             raise ValueError(f"Post {post_id} has no active version")
+        if PostStatus(post.status) in PROTECTED_STATUSES:
+            raise ValueError(f"PROTECTED_STATE:{post.status}")
         src = "user_video" if media_type == "video" else "user_photo"
         media = self.db.add_media(
             post_id=post_id,
@@ -480,6 +539,7 @@ class EditorialService:
             mode=post.mode,
             prompt_used="attach_user_media",
             new_status=str(PostStatus.AWAITING_APPROVAL),
+            expected_base_version_id=current.id,
         )
         updated = self.db.get_post(post_id)
         assert updated is not None
@@ -501,12 +561,15 @@ class EditorialService:
             current = self.db.get_active_version(post_id) if post else None
             if not post or not current:
                 raise ValueError(f"Post {post_id} has no active version")
+            if PostStatus(post.status) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{post.status}")
 
             op_id = f"img-{uuid.uuid4().hex[:12]}"
-            if not self.db.start_operation(post_id, op_id, "generate_image"):
+            if not self.db.start_operation(
+                post_id, op_id, "generate_image", suspend_approval=True
+            ):
                 raise OperationBusyError("Операция уже выполняется для этого поста.")
             try:
-                # Step 1: Compose realistic engineering image prompt
                 prompt_sys = (
                     "Ты фоторедактор строительного канала. Составь один детальный промпт на "
                     "английском для фотореалистичной иллюстрации без текста/надписей на кадре. "
@@ -516,7 +579,7 @@ class EditorialService:
                 prompt_user = f"Текст поста:\n{current.text}"
                 if extra_instruction:
                     prompt_user += f"\nПожелание автора к изображению: {extra_instruction}"
-                img_prompt, _c, warn = await self._run_paid_text(
+                img_prompt, _c, warn, _sources = await self._run_paid_text(
                     kind="text",
                     post_id=post_id,
                     system_prompt=prompt_sys,
@@ -524,7 +587,6 @@ class EditorialService:
                     use_search=False,
                 )
 
-                # Step 2: Up to config.max_auto_image_attempts (default 2) total attempts
                 max_attempts = max(1, self.config.max_auto_image_attempts)
                 chosen_bytes: bytes | None = None
                 chosen_model = (
@@ -535,6 +597,7 @@ class EditorialService:
                 chosen_prompt = img_prompt
                 chosen_verdict = ""
                 issues: list[str] = []
+                last_img_cost = 0.0
 
                 for attempt in range(1, max_attempts + 1):
                     img_resv = await self.budget.reserve(
@@ -548,15 +611,24 @@ class EditorialService:
                         img_res = await self.image_provider.generate_image(
                             chosen_prompt, high_quality=high_quality
                         )
-                        self.budget.settle(img_resv.operation_id, actual_usd=img_res.cost_usd)
+                        self.budget.settle(
+                            img_resv.operation_id,
+                            actual_usd=img_res.cost_usd,
+                            is_estimated=img_res.is_estimated,
+                        )
+                        last_img_cost = img_res.cost_usd
+                    except ConfirmedNoChargeError as exc:
+                        self.budget.fail_no_charge(img_resv.operation_id, str(exc))
+                        raise
                     except Exception as exc:
-                        self.budget.fail(img_resv.operation_id, str(exc), actual_usd=0.0)
+                        self.budget.mark_unknown(
+                            img_resv.operation_id, f"{type(exc).__name__}: {exc}"
+                        )
                         raise
 
                     chosen_bytes = img_res.image_bytes
                     chosen_model = img_res.model
 
-                    # Vision inspection
                     vis_resv = await self.budget.reserve(
                         kind="vision",
                         provider="openai",
@@ -573,9 +645,15 @@ class EditorialService:
                             actual_usd=vis_res.cost_usd,
                             input_tokens=vis_res.input_tokens,
                             output_tokens=vis_res.output_tokens,
+                            is_estimated=vis_res.is_estimated,
                         )
+                    except ConfirmedNoChargeError as exc:
+                        self.budget.fail_no_charge(vis_resv.operation_id, str(exc))
+                        raise
                     except Exception as exc:
-                        self.budget.fail(vis_resv.operation_id, str(exc), actual_usd=0.0)
+                        self.budget.mark_unknown(
+                            vis_resv.operation_id, f"{type(exc).__name__}: {exc}"
+                        )
                         raise
 
                     issues = vis_res.issues
@@ -601,7 +679,7 @@ class EditorialService:
                     prompt=chosen_prompt,
                     vision_verdict=chosen_verdict,
                     model_used=chosen_model,
-                    cost_usd=0.20 if high_quality else 0.06,
+                    cost_usd=last_img_cost,
                 )
                 new_v = self.db.create_version(
                     post_id=post_id,
@@ -610,6 +688,7 @@ class EditorialService:
                     mode=post.mode,
                     prompt_used=chosen_prompt,
                     new_status=str(PostStatus.AWAITING_APPROVAL),
+                    expected_base_version_id=current.id,
                 )
                 updated = self.db.get_post(post_id)
                 assert updated is not None
@@ -617,7 +696,7 @@ class EditorialService:
             finally:
                 self.db.finish_operation(post_id, op_id)
 
-    # ---- Nano Banana & Google Flow prompt preparation (v0.1 bridge for Google AI Pro) ----
+    # ---- Nano Banana & Google Flow prompt preparation ----
 
     async def prepare_external_visual_brief(
         self, actor_tg_id: int, post_id: int, target: str
@@ -641,7 +720,7 @@ class EditorialService:
             )
         else:
             raise ValueError(f"Unsupported external visual target: {target}")
-        brief, _cost, warn = await self._run_paid_text(
+        brief, _cost, warn, _sources = await self._run_paid_text(
             kind="text",
             post_id=post_id,
             system_prompt=sys_p,
@@ -650,7 +729,7 @@ class EditorialService:
         )
         return brief, warn
 
-    # ---- Approval & Rejection (strictly owner-only, works even at budget cap!) ----
+    # ---- Approval, Rejection & Manual Reconciliation of DELIVERY_UNKNOWN ----
 
     def approve_post(
         self,
@@ -660,6 +739,7 @@ class EditorialService:
         *,
         scheduled_at: str | None = None,
         target_channel: str | None = None,
+        allow_reschedule: bool = False,
     ) -> tuple[PostRecord, PostVersionRecord]:
         self._require_owner(actor_tg_id)
         version = self.db.get_version(version_id)
@@ -679,14 +759,33 @@ class EditorialService:
             owner_tg_id=actor_tg_id,
             scheduled_at=scheduled_at,
             target_channel=channel,
+            allow_reschedule=allow_reschedule,
         )
 
     def reject_post(
         self, actor_tg_id: int, post_id: int, reason: str | None = None
     ) -> PostRecord:
         self._require_owner(actor_tg_id)
-        if reason and reason.strip():
-            self.memory.record_author_instruction(f"Отклонено: {reason.strip()}", post_id=post_id)
-        return self.db.update_post_status(
+        post = self.db.get_post(post_id)
+        if not post:
+            raise ValueError(f"Post {post_id} not found")
+        if PostStatus(post.status) in PROTECTED_STATUSES:
+            raise ValueError(f"PROTECTED_STATE:{post.status}")
+        updated = self.db.update_post_status(
             post_id, str(PostStatus.REJECTED), delivery_error=reason, clear_schedule=True
         )
+        if reason and reason.strip():
+            self.memory.record_author_instruction(f"Отклонено: {reason.strip()}", post_id=post_id)
+        return updated
+
+    def resolve_delivery_unknown(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        *,
+        delivered: bool,
+        note: str | None = None,
+    ) -> PostRecord:
+        """Explicit owner-only reconciliation after manual check of Telegram channel (R02)."""
+        self._require_owner(actor_tg_id)
+        return self.db.resolve_delivery_unknown(post_id, delivered=delivered, note=note)

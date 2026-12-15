@@ -1,4 +1,4 @@
-"""Five clean provider interfaces and OpenAI Responses/Images/Transcribe implementation."""
+"""Five clean provider interfaces and OpenAI Responses/Images/Transcribe implementation (R09, R10)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,13 @@ import aiohttp
 from .config import EditorialConfig
 
 
+class ConfirmedNoChargeError(RuntimeError):
+    """Raised ONLY on confirmed pre-execution HTTP errors (400/401/403/404/422) with no billing."""
+
+
+CONFIRMED_NO_CHARGE_HTTP = frozenset({400, 401, 403, 404, 422})
+
+
 @dataclass(frozen=True)
 class TextResult:
     text: str
@@ -19,6 +26,7 @@ class TextResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    is_estimated: bool = True
     sources: list[str] | None = None
 
 
@@ -28,6 +36,7 @@ class ImageResult:
     model: str
     revised_prompt: str | None = None
     cost_usd: float = 0.0
+    is_estimated: bool = True
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,7 @@ class VisionResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    is_estimated: bool = True
 
 
 @dataclass(frozen=True)
@@ -46,10 +56,16 @@ class SpeechResult:
     text: str
     model: str
     cost_usd: float = 0.0
+    is_estimated: bool = True
 
 
 class TextProvider(Protocol):
-    async def generate(self, system_prompt: str, user_prompt: str) -> TextResult: ...
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_bytes_list: list[bytes] | None = None,
+    ) -> TextResult: ...
 
 
 class SearchProvider(Protocol):
@@ -70,24 +86,46 @@ class SpeechProvider(Protocol):
     async def transcribe(self, audio_bytes: bytes, filename: str = "voice.ogg") -> SpeechResult: ...
 
 
-def _extract_response_text(data: dict[str, Any]) -> str:
-    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
-        return data["output_text"].strip()
+# Reference per-1M-token USD pricing table (estimated; verify against live OpenAI billing).
+MODEL_TOKEN_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-6.1-terra": (2.5, 10.0),
+    "gpt-6.2-sol": (5.0, 15.0),
+    "gpt-6.3-astra": (10.0, 30.0),
+}
+
+
+def _extract_response_text_and_sources(data: dict[str, Any]) -> tuple[str, list[str]]:
+    sources: list[str] = []
+    seen: set[str] = set()
     parts: list[str] = []
+
     for item in data.get("output") or []:
         if not isinstance(item, dict):
             continue
         for block in item.get("content") or []:
-            if isinstance(block, dict) and block.get("type") in ("output_text", "text"):
-                txt = block.get("text")
-                if isinstance(txt, str):
-                    parts.append(txt)
-    return "\n".join(parts).strip()
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("output_text", "text") and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            for ann in block.get("annotations") or []:
+                if not isinstance(ann, dict):
+                    continue
+                url = ann.get("url") or (ann.get("url_citation") or {}).get("url")
+                title = ann.get("title") or (ann.get("url_citation") or {}).get("title") or ""
+                if isinstance(url, str) and url and url not in seen:
+                    seen.add(url)
+                    sources.append(f"{title} — {url}".strip(" —") if title else url)
+
+    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+        text = data["output_text"].strip()
+    else:
+        text = "\n".join(parts).strip()
+    return text, sources
 
 
-def _estimate_token_cost(input_tokens: int, output_tokens: int) -> float:
-    # Conservative fallback estimate if exact per-model pricing is not returned by API.
-    return round((input_tokens * 2.5 + output_tokens * 10.0) / 1_000_000.0, 5)
+def _estimate_token_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    in_rate, out_rate = MODEL_TOKEN_PRICING_PER_1M.get(model, (3.0, 12.0))
+    return round((input_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0, 5)
 
 
 class OpenAIProviders:
@@ -99,8 +137,12 @@ class OpenAIProviders:
 
     def _headers(self) -> dict[str, str]:
         if not self.config.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is not configured")
+            raise ConfirmedNoChargeError("OPENAI_API_KEY is not configured")
         return {"Authorization": f"Bearer {self.config.openai_api_key}"}
+
+    def _bound_prompt(self, text: str) -> str:
+        limit = max(1000, self.config.max_prompt_chars)
+        return text[:limit]
 
     async def list_available_models(self) -> list[str]:
         """Free preflight check (GET /v1/models) before any paid generation."""
@@ -108,6 +150,8 @@ class OpenAIProviders:
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             async with session.get(url, headers=self._headers()) as resp:
                 data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(f"OpenAI /models HTTP {resp.status}: {data}")
                 if resp.status >= 400:
                     raise RuntimeError(f"OpenAI /models HTTP {resp.status}: {data}")
                 return sorted(str(m.get("id")) for m in data.get("data") or [] if m.get("id"))
@@ -118,30 +162,54 @@ class OpenAIProviders:
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             async with session.post(url, headers=headers, json=payload) as resp:
                 data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(f"OpenAI /responses HTTP {resp.status}: {data}")
                 if resp.status >= 400:
                     raise RuntimeError(f"OpenAI /responses HTTP {resp.status}: {data}")
                 return data
 
-    async def generate(self, system_prompt: str, user_prompt: str) -> TextResult:
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_bytes_list: list[bytes] | None = None,
+    ) -> TextResult:
         model = self.config.openai_text_model
+        sys_txt = self._bound_prompt(system_prompt)
+        usr_txt = self._bound_prompt(user_prompt)
+
+        if image_bytes_list:
+            user_content: Any = [{"type": "input_text", "text": usr_txt}]
+            for raw_img in image_bytes_list[:3]:
+                b64 = base64.b64encode(raw_img).decode("ascii")
+                user_content.append(
+                    {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}
+                )
+        else:
+            user_content = usr_txt
+
         data = await self._post_responses(
             {
                 "model": model,
+                "max_output_tokens": self.config.max_output_tokens_text,
                 "input": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
+                    {"role": "system", "content": sys_txt},
+                    {"role": "user", "content": user_content},
                 ],
             }
         )
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
+        text, sources = _extract_response_text_and_sources(data)
         return TextResult(
-            text=_extract_response_text(data),
+            text=text,
             model=model,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=_estimate_token_cost(in_tok, out_tok),
+            cost_usd=_estimate_token_cost(model, in_tok, out_tok),
+            is_estimated=True,
+            sources=sources or None,
         )
 
     async def research(self, system_prompt: str, query_prompt: str) -> TextResult:
@@ -149,22 +217,26 @@ class OpenAIProviders:
         data = await self._post_responses(
             {
                 "model": model,
+                "max_output_tokens": self.config.max_output_tokens_text,
                 "tools": [{"type": "web_search_preview"}],
                 "input": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": query_prompt},
+                    {"role": "system", "content": self._bound_prompt(system_prompt)},
+                    {"role": "user", "content": self._bound_prompt(query_prompt)},
                 ],
             }
         )
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
+        text, sources = _extract_response_text_and_sources(data)
         return TextResult(
-            text=_extract_response_text(data),
+            text=text,
             model=model,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=_estimate_token_cost(in_tok, out_tok) + 0.01,
+            cost_usd=_estimate_token_cost(model, in_tok, out_tok) + 0.015,
+            is_estimated=True,
+            sources=sources or None,
         )
 
     async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
@@ -177,13 +249,17 @@ class OpenAIProviders:
         headers = {**self._headers(), "Content-Type": "application/json"}
         payload = {
             "model": model,
-            "prompt": prompt,
+            "prompt": prompt[:3500],
             "size": "1536x1024",
             "output_format": "jpeg",
         }
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             async with session.post(url, headers=headers, json=payload) as resp:
                 data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(
+                        f"OpenAI /images/generations HTTP {resp.status}: {data}"
+                    )
                 if resp.status >= 400:
                     raise RuntimeError(f"OpenAI /images/generations HTTP {resp.status}: {data}")
         item = (data.get("data") or [{}])[0]
@@ -191,12 +267,19 @@ class OpenAIProviders:
         if not b64:
             raise RuntimeError("OpenAI image response did not contain b64_json")
         img_bytes = base64.b64decode(b64)
-        cost = 0.20 if high_quality else 0.06
+        usage = data.get("usage") or {}
+        if usage:
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            cost = max(0.05, _estimate_token_cost(model, in_tok, out_tok))
+        else:
+            cost = 0.22 if high_quality else 0.08
         return ImageResult(
             image_bytes=img_bytes,
             model=model,
             revised_prompt=item.get("revised_prompt"),
             cost_usd=cost,
+            is_estimated=True,
         )
 
     async def inspect_image(
@@ -213,6 +296,7 @@ class OpenAIProviders:
         data = await self._post_responses(
             {
                 "model": model,
+                "max_output_tokens": self.config.max_output_tokens_vision,
                 "input": [
                     {"role": "system", "content": rubric},
                     {
@@ -220,7 +304,7 @@ class OpenAIProviders:
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": f"Промпт: {image_prompt}\n\nТекст поста:\n{post_text[:1200]}",
+                                "text": f"Промпт: {image_prompt[:1500]}\n\nТекст поста:\n{post_text[:1200]}",
                             },
                             {
                                 "type": "input_image",
@@ -234,11 +318,15 @@ class OpenAIProviders:
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
-        raw = _extract_response_text(data)
+        raw, _sources = _extract_response_text_and_sources(data)
         try:
             parsed = json.loads(raw)
         except ValueError:
-            parsed = {"approved": False, "issues": [f"Non-JSON verdict: {raw[:160]}"], "improved_prompt": None}
+            parsed = {
+                "approved": False,
+                "issues": [f"Non-JSON verdict: {raw[:160]}"],
+                "improved_prompt": None,
+            }
         return VisionResult(
             approved=bool(parsed.get("approved", False)),
             issues=[str(x) for x in (parsed.get("issues") or [])],
@@ -246,7 +334,8 @@ class OpenAIProviders:
             model=model,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=_estimate_token_cost(in_tok, out_tok),
+            cost_usd=_estimate_token_cost(model, in_tok, out_tok),
+            is_estimated=True,
         )
 
     async def transcribe(self, audio_bytes: bytes, filename: str = "voice.ogg") -> SpeechResult:
@@ -259,10 +348,18 @@ class OpenAIProviders:
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             async with session.post(url, headers=self._headers(), data=form) as resp:
                 data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(
+                        f"OpenAI /audio/transcriptions HTTP {resp.status}: {data}"
+                    )
                 if resp.status >= 400:
                     raise RuntimeError(f"OpenAI /audio/transcriptions HTTP {resp.status}: {data}")
+        # Conservative estimate scaled by payload size (~$0.006/min; ~10KB/s opus voice)
+        est_minutes = max(0.5, len(audio_bytes) / (10_000.0 * 60.0))
+        cost = round(est_minutes * 0.01, 4)
         return SpeechResult(
             text=str(data.get("text") or "").strip(),
             model=model,
-            cost_usd=0.01,
+            cost_usd=cost,
+            is_estimated=True,
         )

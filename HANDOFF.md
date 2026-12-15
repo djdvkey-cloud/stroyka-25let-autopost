@@ -1,44 +1,49 @@
 # HANDOFF — «Редакция | 25 лет стройки» (`stroyka-25let-autopost`)
 
-Последнее обновление: **2026-12-15** (ветка `feature/ai-editorial-v0.1`, Шаг 1 — локальная реализация v0.1).
+Последнее обновление: **2026-12-15** (ветка `feature/ai-editorial-v0.1`, Шаг 1 · повторная сдача после независимого ревью №1 `R01–R11`).
 
 ---
 
-## 2026-12-15 · Ветка `feature/ai-editorial-v0.1` (Шаг 1 · локальная разработка, $0 расходов)
+## 2026-12-15 · Ветка `feature/ai-editorial-v0.1` (Шаг 1 · после исправления `R01–R10`)
 
 ### Статус и границы
 - **Согласованная архитектура:** Раунды №1–3 (ChatGPT — архитектор и независимый рецензент, Antigravity / Gemini — исполнитель, Дмитрий — владелец и единственный утверждающий).
-- **Выполнено в Шаге 1:** локальная разработка v0.1, автотесты с моками внешних API, подготовка `amvera.yaml`, локальный анализ 15 архивных постов и формирование начального профиля вне Git.
-- **НЕ выполнялось (требует отдельного решения Дмитрия на Шаге 2):** `merge` в `main`, создание платного приложения `stroyka-25let-editor` на Amvera `mia0`, передача секретов, реальные вызовы OpenAI API, публикации в Telegram.
-- **Старый workflow `.github/workflows/publish.yml` не изменялся** (оставлен нетронутым; GitHub уже автоматически отключил его schedule по неактивности, окончательное отключение в коде — после проверки новой системы).
+- **Ревью №1 (`149c450`):** получено 11 замечаний (`R01–R11`) и 11 независимых регрессионных тестов (`test_editorial_review.py`). Все замечания `R01–R10` устранены, тесты добавлены без ослабления условий.
+- **НЕ выполнялось (требует отдельного решения Дмитрия после повторной приёмки):** `merge` в `main`, создание платного приложения `stroyka-25let-editor` на Amvera `mia0`, передача секретов, реальные вызовы OpenAI API, публикации в Telegram.
+- **Старый workflow `.github/workflows/publish.yml` не изменялся.**
+
+### Что исправлено по итогам ревью №1 (`R01–R10`)
+- **R01 (Изолированная тестовая отправка):** добавлен отдельный путь `ChannelPublisher.publish_to_test_channel()`, который не изменяет рабочее утверждение, расписание, статус и `published_archive`. В `EditorialConfig` добавлены проверка `TEST_CHANNEL_ID != CHANNEL_ID` и защитный флаг `ALLOW_MAIN_CHANNEL_PUBLISH=false` по умолчанию.
+- **R02 (Централизованная FSM-валидация и ручная сверка `DELIVERY_UNKNOWN`):** введена матрица `ALLOWED_FSM_TRANSITIONS` (`models.py`), проверяемая внутри SQLite-транзакций (`db.py`). Статусы `PUBLISHED`, `PUBLISHING` и `DELIVERY_UNKNOWN` защищены от обычных правок, отклонения и повторного утверждения. Выход из `DELIVERY_UNKNOWN` возможен только через явную ручную сверку владельца (`resolve_delivery_unknown()` / кнопки `ed:reconcile:<id>:yes|no`).
+- **R03 (Фиксация утверждённого канала и расписания):** в `publish_approved_post()` запрещено переопределение утверждённого адресата (`override_channel != approved_target_channel` → `PermissionError`), перед отправкой проверяются совпадение `approved_target_channel`, `active_version_id` и `approved_scheduled_at` в транзакции `try_claim_publishing()`.
+- **R04 (Живая проверка байтов медиа перед отправкой):** `EditorialDB.verify_version_integrity()` перечитывает актуальные байты всех локальных файлов медиа с диска, сверяет их SHA-256 и пересчитывает `content_sha256` с учётом порядка вложений непосредственно перед отправкой; при расхождении публикация блокируется и пост возвращается в `AWAITING_APPROVAL`.
+- **R05 (Блокировка публикации во время редактирования):** `start_operation(..., suspend_approval=True)` атомарно приостанавливает действующее утверждение и блокирует пост при старте правки/генерации фото; `try_claim_publishing()` проверяет `active_op_id IS NULL`; `create_version()` проверяет `expected_base_version_id`.
+- **R06 (Только личный чат владельца):** в `editorial/bot.py` введена единая проверка `is_owner_private(user_id, chat)` (`chat.type == 'private'` и `chat.id == owner_tg_id`) на всех командах, callback, сообщениях, предпросмотрах и экспорте; экспорт всегда направляется строго на `OWNER_TG_ID`.
+- **R07 (Идемпотентность расписания):** повторное утверждение уже запланированной версии сохраняет прежний `scheduled_at`; перенос времени вынесен в явное действие `ed:resched:<pid>:<vid>` (`allow_reschedule=True`).
+- **R08 (Точный учёт реакций без `LIKE`):** в схеме БД v2 добавлена колонка `published_archive.channel_id`; `update_message_reactions()` проверяет точное совпадение `channel_message_id` (с разбором JSON-списка `published_media_ids_json`) и учитывает `channel_id`.
+- **R09 (Корректный оценочный бюджет):** разделены подтверждённые неоплаченные ошибки (`ConfirmedNoChargeError` на HTTP `400/401/403/404/422` → освобождение резерва) и неопределённый результат (таймауты, сетевые сбои, HTTP `5xx` → статус `unknown_pending_reconcile` с **сохранением** консервативного резерва). Добавлены `max_output_tokens`, `max_prompt_chars` и явный флаг `is_estimated=1`. В UI и документации стоимость честно обозначена как оценочная; рекомендуется дополнительно выставить жёсткий лимит в OpenAI Dashboard.
+- **R10 (Функциональные улучшения):**
+  - повторное открытие карточки любого материала из очереди (`ed:open:<post_id>`) и ручное управление `DELIVERY_UNKNOWN` после перезапуска;
+  - мультимодальный анализ фотографии без текстового комментария автора (`image_bytes_list` → `input_image` в `Responses API`);
+  - гарантированное удаление временного голосового файла `voice_*.ogg` в `finally:` сразу после расшифровки;
+  - извлечение URL-источников (`annotations` / `url_citation`) из `Responses API` и сохранение в `memory_items(category='source')`;
+  - явное предупреждение в лог и владельцу при отсутствующем `editorial_profile.json`;
+  - периодическое резервное копирование SQLite в `scheduler_loop` (`maybe_run_periodic_backup()` с интервалом `BACKUP_INTERVAL_HOURS=24` и ротацией `BACKUP_KEEP_COUNT=7`).
+
+### Фактическое покрытие тестами и ограничения
+- **Команда:** `python -m unittest discover -s tests -v` (Python 3.12.10, `aiogram 3.13.1`, `aiohttp 3.10.10`).
+- **Результат:** **`27/27` тестов `OK`** (2.47s):
+  - `tests/test_editorial_v01.py` — **16 тестов** (7 таблиц SQLite v2 `DELETE` mode, бэкап и ротация, импорт архива, 3 режима, vision-цикл до 2 попыток, Nano Banana/Flow промпты, длинные посты `>1024` и защита `>4096`, голосовые правки и `scope`, аннулирование утверждения, антидубли, права владельца, восстановление после рестарта и 15-мин политика, частичный сбой `MEDIA_SENT` и `DELIVERY_UNKNOWN`, лимит бюджета с сохранением публикации/своих медиа, `ALLOW_MAIN_CHANNEL_PUBLISH=false`, ручная резолюция `DELIVERY_UNKNOWN`, channel-scoped реакции, фото без текста, сохранение URL-источников, `ConfirmedNoChargeError`, `ed:open` и одновременная работа планировщика с фоновой правкой);
+  - `tests/test_editorial_review.py` — **11 независимых регрессионных тестов** от ChatGPT (включены без изменений и ослаблений).
+- **Не проверялось на Шаге 1 (намеренно, без расходов и секретов):** реальный транспорт Telegram Bot API, реальные вызовы OpenAI API (`GET /v1/models`, `Responses`, `Images`, `Transcribe`), сборка и запуск контейнера на Amvera `mia0`.
 
 ### Приватность публичного репозитория
-Репозиторий `djdvkey-cloud/stroyka-25let-autopost` **публичный**. В `.gitignore` жёстко исключены:
-- `data/`, `*.db`, `*.sqlite*`, `.env*` (кроме `.env.example`),
-- `posts_snapshot.json`, `editorial_profile.json`, `backups/`, `drafts/`, `local_media/`.
-Локальный архив 15 постов и начальный редакционный профиль хранятся только локально вне Git (`C:\AI\Работа\Боты\stroyka-25let-archive\`) и на Шаге 2 переносятся в закрытый том `/data/` Amvera.
+В `.gitignore` исключены `data/`, `*.db`, `*.sqlite*`, `.env*` (кроме `.env.example`), `posts_snapshot.json`, `editorial_profile.json`, `backups/`, `drafts/`, `local_media/`. Локальный архив 15 постов и начальный профиль хранятся вне Git (`C:\AI\Работа\Боты\stroyka-25let-archive\`).
 
-### Состав реализации v0.1
-- `main.py` — точка входа: инициализация каталогов и SQLite, безопасное восстановление после рестарта (`recover_interrupted_state`), опциональный сид архива из `/data/posts_snapshot.json`, запуск polling (`allowed_updates=["message", "callback_query", "message_reaction_count"]`) и планировщика.
-- `editorial/config.py` — типизированная конфигурация из переменных окружения (модели OpenAI `gpt-6.1-terra`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gpt-transcribe`; часовой пояс `Asia/Yekaterinburg`; лимиты `$15/$12/$1.50`; окно опоздания `15` мин).
-- `editorial/models.py` — статусы FSM (`IDEA..PUBLISHED/DELIVERY_UNKNOWN`), 3 режима (`autonomous`, `verdict`, `initiative`), категории и scope памяти, детерминированный `content_sha256` (текст + упорядоченные медиа), классификация формата доставки Telegram (`≤1024`, `1025–4096`, `>4096`).
-- `editorial/db.py` — 7 таблиц SQLite (`posts`, `post_versions`, `media`, `memory_items`, `published_archive`, `api_usage`, `settings`), `PRAGMA journal_mode=DELETE` (под Amvera NFS), `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, `schema_version`, уникальность `(post_id, version_no)`, раздельные ID отправленных медиа и текста, `backup_to()` (SQLite Backup API), `export_memory_and_archive()`, гарантированное закрытие соединений.
-- `editorial/budget.py` — `BudgetGuard` с `asyncio.Lock`: предварительное резервирование стоимости до вызова API, уточнение факта (`settle`), освобождение при явной ошибке, предупреждение на `$12`, жёсткий стоп-кран на `$15` (при исчерпании платные генерации остановлены, но утверждённые публикации, экспорт и загрузка своих медиа работают).
-- `editorial/memory.py` — 4 категории памяти + разделение «правь только этот пост» (`post_only`) и «запомни на будущее / всегда / больше так не делай» (`global`), загрузка базового `editorial_profile.json` отдельно от накопленных предпочтений, идемпотентный импортер `posts_snapshot.json`.
-- `editorial/providers.py` — 5 протоколов (`TextProvider`, `SearchProvider`, `ImageProvider`, `VisionProvider`, `SpeechProvider`) и адаптер `OpenAIProviders` поверх `aiohttp` (`Responses API` + `web_search_preview`, `Images API`, `Audio Transcriptions API`, бесплатный preflight `GET /v1/models`).
-- `editorial/workflow.py` — `EditorialService` (архитектурно не имеет ссылки на публикатор): 3 режима подготовки, цикл генерации изображения (макс. 2 автопопытки с `VisionProvider`, `flare` по умолчанию, `sunburst` по запросу), подготовка промптов для `Nano Banana` и `Google Flow`, загрузка пользовательских медиа, аннулирование утверждения при любой правке, строгий контроль `owner_tg_id` и персистентные блокировки операций.
-- `editorial/publisher.py` — `ChannelPublisher`: атомарный claim `try_claim_publishing`, поддержка длинных постов `1025–4096` (отправка медиа → немедленная запись `published_media_ids` в SQLite → отправка текста), блокировка `>4096`, переход в `DELIVERY_UNKNOWN` при сбое/таймауте без автоповтора, политика опоздания `≤15 мин` (более 15 мин → `AWAITING_APPROVAL` без ночного выпуска), фиксация `message_reaction_count`.
-- `editorial/bot.py` — `aiogram 3` интерфейс владельца: мгновенный `callback.answer()` + фоновые `asyncio.create_task`, предпросмотр 1-в-1, кнопки с привязкой к `post_id:version_id`, голосовые и текстовые правки, экспорт памяти и архива.
-- `amvera.yaml`, `requirements.txt`, `.env.example` — готовая конфигурация для развёртывания на Amvera `mia0` (`singleton: true`, `persistenceMount: /data`, Python 3.12).
-
-### Выполненные автотесты
-Команда: `python -m unittest discover -s tests -v` (`tests/test_editorial_v01.py`) — **12/12 тестов `OK`** (все 12 контрольных сценариев из Раунда №3 + проверка схемы БД/бэкапа/импорта и разделения профиля/клавиатур).
-
-### Следующие шаги (после ревью ChatGPT и разрешения Дмитрия)
-1. Независимое ревью PR ветки `feature/ai-editorial-v0.1` со стороны ChatGPT.
-2. Отработка замечаний ревью (при наличии).
-3. Шаг 2 (по отдельному решению Дмитрия): бесплатный `GET /v1/models` по ключу OpenAI, создание отдельного приложения `stroyka-25let-editor` в Amvera `mia0` (тариф `ID=1`, 512 МБ RAM), загрузка `/data/editorial_profile.json` и `/data/posts_snapshot.json`, контрольный прогон в закрытом тестовом канале.
-4. Первый реальный выпуск в `@stroyka_25let` (рекомендованная тема №1 — продолжение поста `#25` о связке опыта стройки, Revit и ИИ) строго после утверждения Дмитрия.
+### Следующие шаги (после повторного ревью ChatGPT и разрешения Дмитрия)
+1. Повторное ревью ветки `feature/ai-editorial-v0.1` и PR со стороны ChatGPT.
+2. Шаг 2 (по отдельному решению Дмитрия): бесплатный `GET /v1/models`, создание отдельного приложения `stroyka-25let-editor` в Amvera `mia0` (тариф `ID=1`, `ALLOW_MAIN_CHANNEL_PUBLISH=false`), загрузка `/data/editorial_profile.json` и `/data/posts_snapshot.json`, контрольный прогон в закрытом тестовом канале.
+3. Включение `ALLOW_MAIN_CHANNEL_PUBLISH=true` и первый реальный выпуск в `@stroyka_25let` (рекомендованная тема №1 — продолжение поста `#25` о связке опыта стройки, Revit и ИИ) строго после утверждения Дмитрия.
 
 ---
 
@@ -46,11 +51,4 @@
 
 - Канал: https://t.me/stroyka_25let (публичный). Бот и канал задаются секретами репозитория `BOT_TOKEN`, `CHANNEL_ID`.
 - Очередь: `queue/N.txt` — текст поста; `queue/media/N/*.jpg` — фото к нему (альбом, порядок по имени файла). Публикуется файл с наименьшим номером.
-- Workflow: `.github/workflows/publish.yml`.
-  - График: `0 14 * * 2,5` — вторник и пятница, 19:00 Екатеринбурга. Плюс контрольные запуски в тот же вечер `0 16` и `0 18` UTC (21:00 и 23:00 Екб).
-  - **Защита от дублей:** публикация только если с начала текущего слота (последние вт/пт 14:00 UTC) в `main` нет коммита «Опубликовано: …».
-  - `concurrency: publish-queue` — запуски не идут параллельно; checkout берёт актуальный `main`.
-  - Пост с фото: альбом `sendMediaGroup`. Если текст ≤ 1024 символов, он идёт подписью к первому фото; иначе после альбома отдельным `sendMessage`. После успешного альбома сразу коммит «Альбом отправлен: N.txt» (медиа удалены из очереди).
-  - После успеха: коммит «Опубликовано: N.txt», файл удалён из очереди.
-- Инцидент 29.09.2026 («Палладиум. Обрушение») исправлен в коммите `2b2f7f6` (`--form-string`, защита от дублей, фиксация альбома отдельным коммитом).
-- По состоянию на 15.12.2026 очередь `queue/` пуста, а GitHub автоматически отключил scheduled workflow после 60 дней без активности.
+- Workflow `.github/workflows/publish.yml` (вт/пт 19:00 Екб + контрольные слоты, исправление `2b2f7f6` после инцидента 29.09.2026): на 15.12.2026 очередь `queue/` пуста, scheduled workflow автоматически отключён GitHub из-за 60 дней неактивности.

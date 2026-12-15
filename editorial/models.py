@@ -1,4 +1,4 @@
-"""Domain models, FSM statuses, creation modes and deterministic content hashing."""
+"""Domain models, centralized FSM transitions, creation modes and deterministic content hashing."""
 
 from __future__ import annotations
 
@@ -28,6 +28,68 @@ class PostStatus(StrEnum):
     DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
 
 
+# Centralized FSM transition matrix enforced inside SQLite transactions (R02).
+# PUBLISHED, PUBLISHING and DELIVERY_UNKNOWN are locked against normal edit/reject/approve flows.
+# Leaving DELIVERY_UNKNOWN is allowed ONLY via explicit manual reconciliation.
+PROTECTED_STATUSES: frozenset[PostStatus] = frozenset(
+    {PostStatus.PUBLISHING, PostStatus.PUBLISHED, PostStatus.DELIVERY_UNKNOWN}
+)
+
+ALLOWED_FSM_TRANSITIONS: dict[PostStatus, frozenset[PostStatus]] = {
+    PostStatus.IDEA: frozenset(
+        {PostStatus.DRAFT, PostStatus.AWAITING_APPROVAL, PostStatus.REJECTED, PostStatus.FAILED}
+    ),
+    PostStatus.DRAFT: frozenset(
+        {PostStatus.DRAFT, PostStatus.REVIEW, PostStatus.AWAITING_APPROVAL, PostStatus.REJECTED, PostStatus.FAILED}
+    ),
+    PostStatus.REVIEW: frozenset(
+        {PostStatus.DRAFT, PostStatus.AWAITING_APPROVAL, PostStatus.REJECTED, PostStatus.FAILED}
+    ),
+    PostStatus.AWAITING_APPROVAL: frozenset(
+        {
+            PostStatus.DRAFT,
+            PostStatus.REVIEW,
+            PostStatus.AWAITING_APPROVAL,
+            PostStatus.APPROVED,
+            PostStatus.SCHEDULED,
+            PostStatus.REJECTED,
+            PostStatus.FAILED,
+        }
+    ),
+    PostStatus.REJECTED: frozenset({PostStatus.DRAFT, PostStatus.AWAITING_APPROVAL}),
+    PostStatus.FAILED: frozenset({PostStatus.DRAFT, PostStatus.AWAITING_APPROVAL, PostStatus.REJECTED}),
+    PostStatus.APPROVED: frozenset(
+        {
+            PostStatus.AWAITING_APPROVAL,
+            PostStatus.APPROVED,
+            PostStatus.SCHEDULED,
+            PostStatus.PUBLISHING,
+            PostStatus.REJECTED,
+        }
+    ),
+    PostStatus.SCHEDULED: frozenset(
+        {
+            PostStatus.AWAITING_APPROVAL,
+            PostStatus.APPROVED,
+            PostStatus.SCHEDULED,
+            PostStatus.PUBLISHING,
+            PostStatus.REJECTED,
+        }
+    ),
+    PostStatus.PUBLISHING: frozenset({PostStatus.PUBLISHED, PostStatus.DELIVERY_UNKNOWN}),
+    PostStatus.PUBLISHED: frozenset(),
+    PostStatus.DELIVERY_UNKNOWN: frozenset(),
+}
+
+
+def validate_fsm_transition(current: str, target: str) -> None:
+    cur = PostStatus(current)
+    nxt = PostStatus(target)
+    allowed = ALLOWED_FSM_TRANSITIONS.get(cur, frozenset())
+    if nxt not in allowed:
+        raise ValueError(f"INVALID_FSM_TRANSITION:{cur.value}->{nxt.value}")
+
+
 class EditorialMode(StrEnum):
     AUTONOMOUS = "autonomous"      # A. Автономная редакция
     VERDICT = "verdict"            # B. Экспертный вердикт (15 сек голос)
@@ -51,6 +113,7 @@ class UsageStatus(StrEnum):
     RESERVED = "reserved"
     SETTLED = "settled"
     FAILED = "failed"
+    UNKNOWN_PENDING_RECONCILE = "unknown_pending_reconcile"
     ABORTED_ON_RESTART = "aborted_on_restart"
 
 

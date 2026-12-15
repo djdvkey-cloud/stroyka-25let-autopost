@@ -21,7 +21,13 @@ from editorial.models import (
     UsageStatus,
     classify_delivery_mode,
 )
-from editorial.providers import ImageResult, SpeechResult, TextResult, VisionResult
+from editorial.providers import (
+    ConfirmedNoChargeError,
+    ImageResult,
+    SpeechResult,
+    TextResult,
+    VisionResult,
+)
 from editorial.publisher import ChannelPublisher
 from editorial.workflow import (
     ContentTooLongError,
@@ -70,8 +76,14 @@ class FakeProviders:
             ),
         ]
 
-    async def generate(self, system_prompt: str, user_prompt: str) -> TextResult:
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_bytes_list: list[bytes] | None = None,
+    ) -> TextResult:
         self.text_calls.append((system_prompt, user_prompt))
+        self.last_image_bytes_list = image_bytes_list
         return TextResult(
             text=self.next_text,
             model="gpt-6.1-terra",
@@ -92,6 +104,7 @@ class FakeProviders:
             input_tokens=900,
             output_tokens=400,
             cost_usd=0.04,
+            sources=["СП 63.13330 — https://example.org/sp63"],
         )
 
     async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
@@ -174,6 +187,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
             channel_id="@stroyka_25let",
             test_channel_id="-100999000111",
             openai_api_key="sk-test-dummy",
+            allow_main_channel_publish=True,
             data_dir=self.root / "data",
             monthly_budget_usd=15.0,
             budget_warn_usd=12.0,
@@ -405,10 +419,11 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
     # ---- Scenario 8: Restart recovery & 15-min late publish policy ----
 
     async def test_08_restart_recovery_and_overdue_policy(self) -> None:
-        # Simulate crash during PUBLISHING, active op, and reserved paid usage
+        # Simulate crash during PUBLISHING, active op on a draft post, and reserved paid usage
         p_crash = self.db.create_post("Краш при отправке", "autonomous", status=PostStatus.PUBLISHING)
-        self.db.start_operation(p_crash.id, "op-crashed", "generate_image")
-        self.db.reserve_usage("usage-crashed", p_crash.id, "image", "openai", "gpt-image-2.6-flare", 0.08)
+        p_op = self.db.create_post("Краш при генерации фото", "autonomous", status=PostStatus.DRAFT)
+        self.db.start_operation(p_op.id, "op-crashed", "generate_image")
+        self.db.reserve_usage("usage-crashed", p_op.id, "image", "openai", "gpt-image-2.6-flare", 0.08)
 
         # Simulate persistent queue surviving restart (one on-time <=15m, one overdue >15m)
         p_ontime, v_on, _w = await self.service.create_autonomous_post(self.owner_id, "Вовремя")
@@ -434,13 +449,14 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         db2 = EditorialDB(self.config.db_path)
         rec = db2.recover_interrupted_state()
         self.assertIn(p_crash.id, rec["publishing_to_unknown"])
-        self.assertIn(p_crash.id, rec["aborted_ops_posts"])
+        self.assertIn(p_op.id, rec["aborted_ops_posts"])
         self.assertEqual(len(rec["aborted_usage_ids"]), 1)
 
         reloaded_crash = db2.get_post(p_crash.id)
-        assert reloaded_crash is not None
+        reloaded_op = db2.get_post(p_op.id)
+        assert reloaded_crash is not None and reloaded_op is not None
         self.assertEqual(reloaded_crash.status, PostStatus.DELIVERY_UNKNOWN)
-        self.assertIsNone(reloaded_crash.active_op_id)
+        self.assertIsNone(reloaded_op.active_op_id)
 
         pub2 = ChannelPublisher(self.config, db2, self.sender)
         sched_report = await pub2.process_due_schedules(now=now)
@@ -574,6 +590,175 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"ed:pubtest:{post.id}:{ver.id}", callbacks)
         self.assertIn(f"ed:ext:{post.id}:{ver.id}:nano_banana", callbacks)
         self.assertIn(f"ed:ext:{post.id}:{ver.id}:google_flow", callbacks)
+
+    async def test_14_main_channel_gate_and_same_channel_rejection(self) -> None:
+        # R01: TEST_CHANNEL_ID == CHANNEL_ID must fail immediately
+        with self.assertRaises(ValueError):
+            EditorialConfig(
+                bot_token="T",
+                owner_tg_id=self.owner_id,
+                channel_id="@stroyka_25let",
+                test_channel_id="@stroyka_25let",
+                openai_api_key="sk-test",
+                data_dir=self.root / "data2",
+            )
+
+        # R01: Default allow_main_channel_publish=False blocks main channel but allows isolated test send
+        safe_cfg = EditorialConfig(
+            bot_token="T",
+            owner_tg_id=self.owner_id,
+            channel_id="@stroyka_25let",
+            test_channel_id="-100999000111",
+            openai_api_key="sk-test",
+            data_dir=self.config.data_dir,
+        )
+        self.assertFalse(safe_cfg.allow_main_channel_publish)
+        safe_pub = ChannelPublisher(safe_cfg, self.db, self.sender)
+        p, v, _ = await self.service.create_autonomous_post(self.owner_id, "Гейт")
+        self.service.approve_post(self.owner_id, p.id, v.id, target_channel=safe_cfg.channel_id)
+        with self.assertRaises(PermissionError):
+            await safe_pub.publish_approved_post(p.id, v.id)
+        self.assertFalse(self.sender.sent)
+
+        # Isolated test channel works without changing status or archive
+        test_out = await safe_pub.publish_to_test_channel(p.id, v.id)
+        self.assertTrue(test_out.published)
+        self.assertEqual(self.db.get_post(p.id).status, PostStatus.APPROVED)  # type: ignore[union-attr]
+
+    async def test_15_manual_reconcile_delivery_unknown_and_channel_scoped_reactions(self) -> None:
+        # R02: Only explicit manual resolve leaves DELIVERY_UNKNOWN
+        p, v, _ = await self.service.create_autonomous_post(self.owner_id, "Сверка")
+        self.service.approve_post(self.owner_id, p.id, v.id)
+        self.sender.fail_on_text = TimeoutError("lost packet")
+        out = await self.publisher.publish_approved_post(p.id, v.id)
+        self.assertEqual(out.post.status, PostStatus.DELIVERY_UNKNOWN)
+
+        with self.assertRaises(ValueError):
+            self.service.reject_post(self.owner_id, p.id)
+
+        # Resolve as NOT delivered -> returns to AWAITING_APPROVAL with approval cleared
+        resolved = self.service.resolve_delivery_unknown(self.owner_id, p.id, delivered=False)
+        self.assertEqual(resolved.status, PostStatus.AWAITING_APPROVAL)
+        self.assertIsNone(self.db.get_version(v.id).approved_at)  # type: ignore[union-attr]
+
+        # Re-approve and publish, then verify channel-scoped reactions (R08)
+        self.sender.fail_on_text = None
+        self.service.approve_post(self.owner_id, p.id, v.id)
+        pub_out = await self.publisher.publish_approved_post(p.id, v.id)
+        mid = pub_out.post.published_text_message_id
+        assert mid is not None
+        # Reaction from ANOTHER channel with same message_id must be ignored!
+        self.publisher.record_reaction_count_update(mid, {"🔥": 9}, channel_id="-100other")
+        self.assertEqual(self.db.get_post(p.id).reactions_json, {})  # type: ignore[union-attr]
+        # Reaction from the actual channel updates accurately
+        self.publisher.record_reaction_count_update(mid, {"🔥": 4}, channel_id=self.config.channel_id)
+        self.assertEqual(self.db.get_post(p.id).reactions_json, {"🔥": 4})  # type: ignore[union-attr]
+
+    async def test_16_photo_without_caption_sources_backup_rotation_and_no_charge_error(self) -> None:
+        # R10: Photo without caption sends actual image bytes to multimodal text_provider
+        photo = self.config.media_dir / "site.jpg"
+        photo.write_bytes(b"\xff\xd8\xffREAL_SITE_PHOTO")
+        p, v, _ = await self.service.create_initiative_post(
+            self.owner_id, "", user_media=[(str(photo), "photo", "TG_PHOTO_1")]
+        )
+        self.assertEqual(v.version_no, 1)
+        self.assertEqual(self.providers.last_image_bytes_list, [b"\xff\xd8\xffREAL_SITE_PHOTO"])
+
+        # R10: Sources returned by SearchProvider are persisted in memory_items(category='source')
+        p_auto, _va, _ = await self.service.create_autonomous_post(self.owner_id, "Источники")
+        sources = self.db.get_memory_items(scope="post_only", category="source", post_id=p_auto.id)
+        self.assertEqual(len(sources), 1)
+        self.assertIn("https://example.org/sp63", sources[0]["content"])
+
+        # R09: ConfirmedNoChargeError releases reserve (does NOT inflate spend)
+        before_spend = self.budget.get_summary()["monthly_spend_usd"]
+        orig_gen = self.providers.generate
+
+        async def bad_request(*args, **kwargs):
+            raise ConfirmedNoChargeError("HTTP 400 invalid model")
+
+        self.providers.generate = bad_request  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(ConfirmedNoChargeError):
+                await self.service.revise_post_text(self.owner_id, p_auto.id, "Правка")
+        finally:
+            self.providers.generate = orig_gen  # type: ignore[method-assign]
+        self.assertEqual(self.budget.get_summary()["monthly_spend_usd"], before_spend)
+
+        # R10: Periodic backup creates snapshot and respects interval + rotation
+        t0 = datetime(2026, 12, 16, 10, 0, tzinfo=self.config.tz)
+        b1 = self.publisher.maybe_run_periodic_backup(now=t0)
+        self.assertIsNotNone(b1)
+        self.assertTrue(b1.is_file())  # type: ignore[union-attr]
+        # Within 24h interval -> skipped
+        self.assertIsNone(self.publisher.maybe_run_periodic_backup(now=t0 + timedelta(hours=2)))
+        # After 25h -> creates new backup
+        b2 = self.publisher.maybe_run_periodic_backup(now=t0 + timedelta(hours=25))
+        self.assertIsNotNone(b2)
+        self.assertNotEqual(b1, b2)
+
+        # R10: Missing editorial_profile.json sets explicit warning flag
+        self.assertFalse(self.memory.profile_loaded_from_file)
+
+    async def test_17_reopen_from_queue_reconcile_buttons_and_scheduler_concurrency(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from editorial.bot import build_editorial_router
+
+        bot_mock = AsyncMock()
+        router = build_editorial_router(
+            config=self.config,
+            db=self.db,
+            memory=self.memory,
+            budget=self.budget,
+            service=self.service,
+            publisher=self.publisher,
+            providers=self.providers,
+            bot=bot_mock,
+        )
+
+        # Create 2 posts: p_sched is due for scheduler, p_edit is being edited in background
+        p_sched, v_sched, _ = await self.service.create_autonomous_post(self.owner_id, "Выход по плану")
+        p_edit, v_edit, _ = await self.service.create_autonomous_post(self.owner_id, "В правке")
+        due = datetime.now(self.config.tz) + timedelta(minutes=10)
+        self.service.approve_post(self.owner_id, p_sched.id, v_sched.id, scheduled_at=due.isoformat())
+        self.service.approve_post(self.owner_id, p_edit.id, v_edit.id, scheduled_at=due.isoformat())
+
+        started, release = asyncio.Event(), asyncio.Event()
+        orig_gen = self.providers.generate
+
+        async def slow_gen(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await orig_gen(*args, **kwargs)
+
+        self.providers.generate = slow_gen  # type: ignore[method-assign]
+        edit_task = asyncio.create_task(
+            self.service.revise_post_text(self.owner_id, p_edit.id, "Сократи на абзац")
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            # Scheduler runs concurrently: publishes p_sched, skips p_edit (editing in progress)
+            sched_res = await self.publisher.process_due_schedules(now=due)
+            self.assertEqual(sched_res["published"], [p_sched.id])
+        finally:
+            release.set()
+            await edit_task
+            self.providers.generate = orig_gen  # type: ignore[method-assign]
+
+        self.assertEqual(self.db.get_post(p_sched.id).status, PostStatus.PUBLISHED)  # type: ignore[union-attr]
+        self.assertEqual(self.db.get_post(p_edit.id).status, PostStatus.AWAITING_APPROVAL)  # type: ignore[union-attr]
+
+        # Re-open post card from queue via ed:open:<post_id> in owner private chat (R10)
+        cb = SimpleNamespace(
+            data=f"ed:open:{p_edit.id}",
+            from_user=SimpleNamespace(id=self.owner_id),
+            message=SimpleNamespace(chat=SimpleNamespace(id=self.owner_id, type="private")),
+            answer=AsyncMock(),
+        )
+        await router.callback_query.handlers[0].callback(cb)
+        self.assertGreaterEqual(bot_mock.send_message.await_count, 2)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class EditorialConfig:
     bot_token: str
@@ -15,12 +21,17 @@ class EditorialConfig:
     channel_id: str
     test_channel_id: str | None
     openai_api_key: str
+    # Safety gate (R01): main channel publishing is OFF by default until explicit launch approval.
+    allow_main_channel_publish: bool = False
     openai_base_url: str = "https://api.openai.com/v1"
     openai_text_model: str = "gpt-6.1-terra"
     openai_vision_model: str = "gpt-6.1-terra"
     openai_image_model_default: str = "gpt-image-2.6-flare"
     openai_image_model_hq: str = "gpt-image-2.6-sunburst"
     openai_stt_model: str = "gpt-transcribe"
+    max_output_tokens_text: int = 2200
+    max_output_tokens_vision: int = 500
+    max_prompt_chars: int = 16000
     data_dir: Path = Path("/data")
     editorial_profile_path: Path | None = None
     archive_seed_path: Path | None = None
@@ -31,12 +42,24 @@ class EditorialConfig:
     max_auto_image_attempts: int = 2
     max_auto_text_revisions: int = 2
     late_publish_window_minutes: int = 15
+    backup_interval_hours: int = 24
+    backup_keep_count: int = 7
     public_channel_slug: str = "stroyka_25let"
     # Schedule: Tuesday (1) and Friday (4) at 19:00 local time.
     publish_weekdays: tuple[int, ...] = (1, 4)
     publish_hour: int = 19
     publish_minute: int = 0
     scheduler_poll_seconds: int = 30
+
+    def __post_init__(self) -> None:
+        if (
+            self.test_channel_id
+            and self.channel_id
+            and self.test_channel_id.strip().lower() == self.channel_id.strip().lower()
+        ):
+            raise ValueError(
+                "TEST_CHANNEL_ID must be different from CHANNEL_ID to isolate test deliveries."
+            )
 
     @property
     def db_path(self) -> Path:
@@ -77,6 +100,9 @@ class EditorialConfig:
             channel_id=os.getenv("CHANNEL_ID", "@stroyka_25let").strip(),
             test_channel_id=test_ch,
             openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            allow_main_channel_publish=_parse_bool(
+                os.getenv("ALLOW_MAIN_CHANNEL_PUBLISH"), default=False
+            ),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
             openai_text_model=os.getenv("OPENAI_TEXT_MODEL", "gpt-6.1-terra").strip(),
             openai_vision_model=os.getenv("OPENAI_VISION_MODEL", "gpt-6.1-terra").strip(),
@@ -87,6 +113,9 @@ class EditorialConfig:
                 "OPENAI_IMAGE_MODEL_HQ", "gpt-image-2.6-sunburst"
             ).strip(),
             openai_stt_model=os.getenv("OPENAI_STT_MODEL", "gpt-transcribe").strip(),
+            max_output_tokens_text=int(os.getenv("MAX_OUTPUT_TOKENS_TEXT", "2200")),
+            max_output_tokens_vision=int(os.getenv("MAX_OUTPUT_TOKENS_VISION", "500")),
+            max_prompt_chars=int(os.getenv("MAX_PROMPT_CHARS", "16000")),
             data_dir=data_dir,
             editorial_profile_path=Path(profile_raw) if profile_raw else None,
             archive_seed_path=Path(seed_raw) if seed_raw else None,
@@ -97,5 +126,7 @@ class EditorialConfig:
             max_auto_image_attempts=int(os.getenv("MAX_AUTO_IMAGE_ATTEMPTS", "2")),
             max_auto_text_revisions=int(os.getenv("MAX_AUTO_TEXT_REVISIONS", "2")),
             late_publish_window_minutes=int(os.getenv("LATE_PUBLISH_WINDOW_MINUTES", "15")),
+            backup_interval_hours=int(os.getenv("BACKUP_INTERVAL_HOURS", "24")),
+            backup_keep_count=int(os.getenv("BACKUP_KEEP_COUNT", "7")),
             public_channel_slug=os.getenv("PUBLIC_CHANNEL_SLUG", "stroyka_25let").strip(),
         )

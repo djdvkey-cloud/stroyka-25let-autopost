@@ -1,4 +1,4 @@
-"""SQLite persistence layer (7 tables, DELETE journal mode for Amvera NFS)."""
+"""SQLite persistence layer (7 tables, DELETE journal mode, strict FSM & media integrity checks)."""
 
 from __future__ import annotations
 
@@ -11,15 +11,17 @@ from typing import Any, Iterator
 
 from .models import (
     MediaRecord,
+    PROTECTED_STATUSES,
     PostRecord,
     PostStatus,
     PostVersionRecord,
     UsageStatus,
     compute_content_sha256,
     utc_now_iso,
+    validate_fsm_transition,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -85,6 +87,7 @@ CREATE TABLE IF NOT EXISTS memory_items (
 
 CREATE TABLE IF NOT EXISTS published_archive (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL DEFAULT '',
     channel_post_id INTEGER UNIQUE,
     published_at TEXT NOT NULL,
     text TEXT NOT NULL,
@@ -102,9 +105,12 @@ CREATE TABLE IF NOT EXISTS api_usage (
     kind TEXT NOT NULL,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('reserved', 'settled', 'failed', 'aborted_on_restart')),
+    status TEXT NOT NULL CHECK(status IN (
+        'reserved', 'settled', 'failed', 'unknown_pending_reconcile', 'aborted_on_restart'
+    )),
     estimated_usd REAL NOT NULL DEFAULT 0.0,
     actual_usd REAL,
+    is_estimated INTEGER NOT NULL DEFAULT 1,
     input_tokens INTEGER,
     output_tokens INTEGER,
     error_text TEXT,
@@ -175,6 +181,23 @@ class EditorialDB:
     def _init_schema(self) -> None:
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight forward-migration for v1 -> v2 columns if upgrading an existing DB.
+            arch_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(published_archive);").fetchall()
+            }
+            if "channel_id" not in arch_cols:
+                conn.execute(
+                    "ALTER TABLE published_archive ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';"
+                )
+            usage_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(api_usage);").fetchall()
+            }
+            if "is_estimated" not in usage_cols:
+                conn.execute(
+                    "ALTER TABLE api_usage ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 1;"
+                )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             now = utc_now_iso()
             conn.execute(
@@ -233,7 +256,7 @@ class EditorialDB:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else default
 
-    # ---- Posts & Immutable Versions ----
+    # ---- Row Mappers ----
 
     @staticmethod
     def _row_to_post(row: sqlite3.Row) -> PostRecord:
@@ -295,6 +318,8 @@ class EditorialDB:
             created_at=str(row["created_at"]),
         )
 
+    # ---- Posts & Immutable Versions ----
+
     def create_post(
         self,
         topic: str,
@@ -352,6 +377,11 @@ class EditorialDB:
         now = utc_now_iso()
         digest = sha256 or file_sha256(Path(file_path))
         with self.transaction() as conn:
+            prow = conn.execute("SELECT status FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            if PostStatus(str(prow["status"])) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{prow['status']}")
             cur = conn.execute(
                 """
                 INSERT INTO media(
@@ -391,7 +421,11 @@ class EditorialDB:
             return [by_id[mid] for mid in media_ids if mid in by_id]
 
     def _build_media_fingerprints(
-        self, conn: sqlite3.Connection, media_ids: list[int]
+        self,
+        conn: sqlite3.Connection,
+        media_ids: list[int],
+        *,
+        verify_live_disk_bytes: bool = False,
     ) -> list[dict[str, Any]]:
         if not media_ids:
             return []
@@ -405,7 +439,22 @@ class EditorialDB:
         for idx, mid in enumerate(media_ids):
             r = by_id.get(mid)
             if r is None:
-                raise ValueError(f"Media id={mid} not found")
+                raise ValueError(f"MEDIA_NOT_FOUND:{mid}")
+            recorded_sha = r["sha256"]
+            fpath = Path(str(r["file_path"]))
+            if verify_live_disk_bytes:
+                if fpath.is_file():
+                    live_sha = file_sha256(fpath)
+                    if recorded_sha and live_sha != recorded_sha:
+                        raise ValueError(f"MEDIA_FILE_MODIFIED:id={mid}")
+                    effective_sha = live_sha
+                elif r["telegram_file_id"] and not recorded_sha:
+                    # Telegram-hosted remote file without local copy
+                    effective_sha = recorded_sha
+                else:
+                    raise ValueError(f"MEDIA_FILE_MISSING:id={mid}")
+            else:
+                effective_sha = recorded_sha
             fingerprints.append(
                 {
                     "order": idx,
@@ -413,10 +462,27 @@ class EditorialDB:
                     "media_type": r["media_type"],
                     "file_path": r["file_path"],
                     "telegram_file_id": r["telegram_file_id"],
-                    "sha256": r["sha256"],
+                    "sha256": effective_sha,
                 }
             )
         return fingerprints
+
+    def verify_version_integrity(self, post_id: int, version_id: int) -> None:
+        """Re-read actual bytes of local media files on disk and verify against approved SHA-256 (R04)."""
+        with self.connect() as conn:
+            vrow = conn.execute(
+                "SELECT * FROM post_versions WHERE id = ? AND post_id = ?",
+                (version_id, post_id),
+            ).fetchone()
+            if not vrow:
+                raise ValueError("VERSION_NOT_FOUND")
+            media_ids = json.loads(vrow["media_ids_json"] or "[]")
+            live_fps = self._build_media_fingerprints(
+                conn, media_ids, verify_live_disk_bytes=True
+            )
+            recomputed = compute_content_sha256(str(vrow["text"]), live_fps)
+            if recomputed != str(vrow["content_sha256"]):
+                raise ValueError("CONTENT_HASH_MISMATCH")
 
     def create_version(
         self,
@@ -426,16 +492,33 @@ class EditorialDB:
         mode: str,
         prompt_used: str | None = None,
         new_status: str = PostStatus.AWAITING_APPROVAL,
+        expected_base_version_id: int | None = None,
     ) -> PostVersionRecord:
-        """Create a new immutable version; automatically invalidates any prior approval."""
+        """Create immutable version inside transaction; enforces FSM & base-version check (R02, R05)."""
         now = utc_now_iso()
         with self.transaction() as conn:
+            prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            current_status = str(prow["status"])
+            if PostStatus(current_status) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{current_status}")
+            validate_fsm_transition(current_status, str(new_status))
+
+            if (
+                expected_base_version_id is not None
+                and prow["active_version_id"] != expected_base_version_id
+            ):
+                raise ValueError("BASE_VERSION_CHANGED")
+
             row = conn.execute(
                 "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM post_versions WHERE post_id = ?",
                 (post_id,),
             ).fetchone()
             next_v = int(row["max_v"]) + 1
-            fingerprints = self._build_media_fingerprints(conn, media_ids)
+            fingerprints = self._build_media_fingerprints(
+                conn, media_ids, verify_live_disk_bytes=True
+            )
             digest = compute_content_sha256(text, fingerprints)
             cur = conn.execute(
                 """
@@ -457,7 +540,6 @@ class EditorialDB:
                 ),
             )
             vid = int(cur.lastrowid)
-            # Creating a new substantive version always clears scheduled_at / prior approval.
             conn.execute(
                 """
                 UPDATE posts
@@ -491,8 +573,10 @@ class EditorialDB:
         owner_tg_id: int,
         scheduled_at: str | None,
         target_channel: str,
+        *,
+        allow_reschedule: bool = False,
     ) -> tuple[PostRecord, PostVersionRecord]:
-        """Bind approval strictly to active version_id, checksum, owner_tg_id and schedule."""
+        """Bind approval strictly to active version_id, live media SHA-256, owner & schedule (R02, R04, R07)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -500,12 +584,13 @@ class EditorialDB:
                 raise ValueError(f"Post {post_id} not found")
             if prow["active_version_id"] != version_id:
                 raise ValueError("STALE_VERSION")
-            if prow["status"] in (
-                PostStatus.PUBLISHED,
-                PostStatus.PUBLISHING,
-                PostStatus.DELIVERY_UNKNOWN,
-            ):
-                raise ValueError(f"INVALID_STATE:{prow['status']}")
+            if prow["active_op_id"] is not None:
+                raise ValueError("OPERATION_IN_PROGRESS")
+
+            cur_status = str(prow["status"])
+            if PostStatus(cur_status) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{cur_status}")
+
             vrow = conn.execute(
                 "SELECT * FROM post_versions WHERE id = ? AND post_id = ?",
                 (version_id, post_id),
@@ -513,16 +598,30 @@ class EditorialDB:
             if not vrow:
                 raise ValueError("VERSION_NOT_FOUND")
 
-            # Verify checksum integrity before approval
+            # Verify live bytes on disk match version checksum before approval (R04)
             media_ids = json.loads(vrow["media_ids_json"] or "[]")
             recomputed = compute_content_sha256(
-                str(vrow["text"]), self._build_media_fingerprints(conn, media_ids)
+                str(vrow["text"]),
+                self._build_media_fingerprints(conn, media_ids, verify_live_disk_bytes=True),
             )
             if recomputed != str(vrow["content_sha256"]):
                 raise ValueError("CONTENT_HASH_MISMATCH")
 
-            # Idempotent re-approval of same already-approved version/schedule
-            next_status = PostStatus.SCHEDULED if scheduled_at else PostStatus.APPROVED
+            # Idempotent scheduling (R07): repeating approve on already-scheduled same version keeps slot!
+            effective_schedule = scheduled_at
+            if (
+                not allow_reschedule
+                and scheduled_at is not None
+                and vrow["approved_at"] is not None
+                and cur_status == PostStatus.SCHEDULED
+                and prow["scheduled_at"] is not None
+                and prow["target_channel"] == target_channel
+            ):
+                effective_schedule = str(prow["scheduled_at"])
+
+            next_status = PostStatus.SCHEDULED if effective_schedule else PostStatus.APPROVED
+            validate_fsm_transition(cur_status, str(next_status))
+
             conn.execute(
                 """
                 UPDATE post_versions
@@ -532,7 +631,7 @@ class EditorialDB:
                     approved_target_channel = ?
                 WHERE id = ?
                 """,
-                (now, owner_tg_id, scheduled_at, target_channel, version_id),
+                (now, owner_tg_id, effective_schedule, target_channel, version_id),
             )
             conn.execute(
                 """
@@ -540,10 +639,11 @@ class EditorialDB:
                 SET status = ?,
                     scheduled_at = ?,
                     target_channel = ?,
+                    delivery_error = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (str(next_status), scheduled_at, target_channel, now, post_id),
+                (str(next_status), effective_schedule, target_channel, now, post_id),
             )
             new_p = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             new_v = conn.execute("SELECT * FROM post_versions WHERE id = ?", (version_id,)).fetchone()
@@ -556,8 +656,13 @@ class EditorialDB:
         delivery_error: str | None = None,
         clear_schedule: bool = False,
     ) -> PostRecord:
+        """Transition post status with centralized FSM guard inside SQLite transaction (R02)."""
         now = utc_now_iso()
         with self.transaction() as conn:
+            prow = conn.execute("SELECT status FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            validate_fsm_transition(str(prow["status"]), str(status))
             if clear_schedule:
                 conn.execute(
                     """
@@ -579,8 +684,89 @@ class EditorialDB:
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self._row_to_post(row)
 
-    def try_claim_publishing(self, post_id: int, version_id: int) -> bool:
-        """Atomically transition APPROVED/SCHEDULED -> PUBLISHING (prevents double send)."""
+    def resolve_delivery_unknown(
+        self,
+        post_id: int,
+        *,
+        delivered: bool,
+        note: str | None = None,
+        media_message_ids: list[int] | None = None,
+        text_message_id: int | None = None,
+    ) -> PostRecord:
+        """Explicit manual reconciliation path out of DELIVERY_UNKNOWN after owner verifies channel (R02)."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            if prow["status"] != PostStatus.DELIVERY_UNKNOWN:
+                raise ValueError(f"NOT_DELIVERY_UNKNOWN:{prow['status']}")
+
+            if delivered:
+                m_ids = (
+                    media_message_ids
+                    if media_message_ids is not None
+                    else json.loads(prow["published_media_ids_json"] or "[]")
+                )
+                t_id = (
+                    text_message_id
+                    if text_message_id is not None
+                    else prow["published_text_message_id"]
+                )
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET status = ?,
+                        published_media_ids_json = ?,
+                        published_text_message_id = ?,
+                        delivery_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(PostStatus.PUBLISHED),
+                        json.dumps(m_ids),
+                        t_id,
+                        note or "Подтверждено вручную владельцем.",
+                        now,
+                        post_id,
+                    ),
+                )
+            else:
+                # Clear approval on active version so author must re-approve explicitly before any resend.
+                if prow["active_version_id"] is not None:
+                    conn.execute(
+                        """
+                        UPDATE post_versions
+                        SET approved_at = NULL, approved_by_tg_id = NULL,
+                            approved_scheduled_at = NULL, approved_target_channel = NULL
+                        WHERE id = ?
+                        """,
+                        (prow["active_version_id"],),
+                    )
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET status = ?,
+                        scheduled_at = NULL,
+                        delivery_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(PostStatus.AWAITING_APPROVAL),
+                        note or "Владелец подтвердил, что пост не вышел; требуется новое утверждение.",
+                        now,
+                        post_id,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self._row_to_post(row)
+
+    def try_claim_publishing(
+        self, post_id: int, version_id: int, expected_target_channel: str
+    ) -> bool:
+        """Atomically claim APPROVED/SCHEDULED -> PUBLISHING only if no edit op is active (R03, R05)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             cur = conn.execute(
@@ -589,10 +775,17 @@ class EditorialDB:
                 SET status = ?, delivery_error = NULL, updated_at = ?
                 WHERE id = ?
                   AND active_version_id = ?
+                  AND active_op_id IS NULL
+                  AND target_channel = ?
                   AND status IN (?, ?)
                   AND EXISTS (
                       SELECT 1 FROM post_versions
-                      WHERE id = ? AND post_id = ? AND approved_at IS NOT NULL AND approved_by_tg_id IS NOT NULL
+                      WHERE id = ?
+                        AND post_id = ?
+                        AND approved_at IS NOT NULL
+                        AND approved_by_tg_id IS NOT NULL
+                        AND approved_target_channel = ?
+                        AND COALESCE(approved_scheduled_at, '') = COALESCE(posts.scheduled_at, '')
                   )
                 """,
                 (
@@ -600,10 +793,12 @@ class EditorialDB:
                     now,
                     post_id,
                     version_id,
+                    expected_target_channel,
                     str(PostStatus.APPROVED),
                     str(PostStatus.SCHEDULED),
                     version_id,
                     post_id,
+                    expected_target_channel,
                 ),
             )
             return cur.rowcount == 1
@@ -623,6 +818,7 @@ class EditorialDB:
     def mark_published(
         self,
         post_id: int,
+        channel_id: str,
         media_message_ids: list[int],
         text_message_id: int | None,
         published_text: str,
@@ -631,6 +827,10 @@ class EditorialDB:
         now = utc_now_iso()
         primary_msg_id = text_message_id or (media_message_ids[0] if media_message_ids else None)
         with self.transaction() as conn:
+            prow = conn.execute("SELECT status FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            validate_fsm_transition(str(prow["status"]), str(PostStatus.PUBLISHED))
             conn.execute(
                 """
                 UPDATE posts
@@ -653,20 +853,63 @@ class EditorialDB:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO published_archive(
-                        channel_post_id, published_at, text, tags_json, source, created_at
+                        channel_id, channel_post_id, published_at, text, tags_json, source, created_at
                     )
-                    VALUES (?, ?, ?, ?, 'bot', ?)
+                    VALUES (?, ?, ?, ?, ?, 'bot', ?)
                     """,
-                    (primary_msg_id, now, published_text, json.dumps(tags, ensure_ascii=False), now),
+                    (
+                        channel_id,
+                        primary_msg_id,
+                        now,
+                        published_text,
+                        json.dumps(tags, ensure_ascii=False),
+                        now,
+                    ),
                 )
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self._row_to_post(row)
 
-    # ---- Persistent Background Operation Locks ----
+    # ---- Persistent Background Operation Locks (R05) ----
 
-    def start_operation(self, post_id: int, op_id: str, op_kind: str) -> bool:
+    def start_operation(
+        self, post_id: int, op_id: str, op_kind: str, *, suspend_approval: bool = False
+    ) -> bool:
+        """Atomically lock post for background op; optionally suspend existing approval immediately."""
         now = utc_now_iso()
         with self.transaction() as conn:
+            prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Post {post_id} not found")
+            if PostStatus(str(prow["status"])) in PROTECTED_STATUSES:
+                raise ValueError(f"PROTECTED_STATE:{prow['status']}")
+            if prow["active_op_id"] is not None:
+                return False
+
+            if suspend_approval and prow["status"] in (PostStatus.APPROVED, PostStatus.SCHEDULED):
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET active_op_id = ?,
+                        active_op_kind = ?,
+                        status = ?,
+                        scheduled_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND active_op_id IS NULL
+                    """,
+                    (op_id, op_kind, str(PostStatus.AWAITING_APPROVAL), now, post_id),
+                )
+                if prow["active_version_id"] is not None:
+                    conn.execute(
+                        """
+                        UPDATE post_versions
+                        SET approved_at = NULL, approved_by_tg_id = NULL,
+                            approved_scheduled_at = NULL, approved_target_channel = NULL
+                        WHERE id = ?
+                        """,
+                        (prow["active_version_id"],),
+                    )
+                return True
+
             cur = conn.execute(
                 """
                 UPDATE posts
@@ -805,16 +1048,22 @@ class EditorialDB:
         views: int | None = None,
         reactions: dict[str, int] | None = None,
         source: str = "import",
+        channel_id: str = "",
     ) -> bool:
         now = utc_now_iso()
         with self.transaction() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO published_archive(
-                    channel_post_id, published_at, text, tags_json, views, reactions_json, source, created_at
+                    channel_id, channel_post_id, published_at, text, tags_json,
+                    views, reactions_json, source, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel_post_id) DO UPDATE SET
+                    channel_id = CASE
+                        WHEN excluded.channel_id != '' THEN excluded.channel_id
+                        ELSE published_archive.channel_id
+                    END,
                     views = COALESCE(excluded.views, published_archive.views),
                     reactions_json = CASE
                         WHEN excluded.reactions_json != '{}' THEN excluded.reactions_json
@@ -822,6 +1071,7 @@ class EditorialDB:
                     END
                 """,
                 (
+                    channel_id,
                     channel_post_id,
                     published_at,
                     text,
@@ -848,29 +1098,69 @@ class EditorialDB:
                 result.append(d)
             return result
 
-    def update_message_reactions(self, channel_message_id: int, reactions: dict[str, int]) -> None:
+    def update_message_reactions(
+        self,
+        channel_message_id: int,
+        reactions: dict[str, int],
+        *,
+        channel_id: str | None = None,
+    ) -> int:
+        """Exact message ID + optional channel_id matching; never uses substring LIKE (R08)."""
         now = utc_now_iso()
+        target_mid = int(channel_message_id)
         rjson = json.dumps(reactions, ensure_ascii=False)
+        updated_posts = 0
         with self.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE posts
-                SET reactions_json = ?, updated_at = ?
-                WHERE published_text_message_id = ?
-                   OR published_media_ids_json LIKE ?
-                """,
-                (rjson, now, channel_message_id, f"%{channel_message_id}%"),
-            )
-            conn.execute(
-                """
-                UPDATE published_archive
-                SET reactions_json = ?
-                WHERE channel_post_id = ?
-                """,
-                (rjson, channel_message_id),
-            )
+            if channel_id:
+                rows = conn.execute(
+                    """
+                    SELECT id, published_media_ids_json, published_text_message_id
+                    FROM posts
+                    WHERE status = ? AND target_channel = ?
+                    """,
+                    (str(PostStatus.PUBLISHED), channel_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, published_media_ids_json, published_text_message_id
+                    FROM posts
+                    WHERE status = ?
+                    """,
+                    (str(PostStatus.PUBLISHED),),
+                ).fetchall()
 
-    # ---- API Usage & Budget Queries ----
+            for r in rows:
+                text_mid = r["published_text_message_id"]
+                media_mids = [int(x) for x in json.loads(r["published_media_ids_json"] or "[]")]
+                if (text_mid is not None and int(text_mid) == target_mid) or (target_mid in media_mids):
+                    conn.execute(
+                        "UPDATE posts SET reactions_json = ?, updated_at = ? WHERE id = ?",
+                        (rjson, now, int(r["id"])),
+                    )
+                    updated_posts += 1
+
+            if channel_id:
+                conn.execute(
+                    """
+                    UPDATE published_archive
+                    SET reactions_json = ?
+                    WHERE channel_post_id = ? AND (channel_id = ? OR channel_id = '')
+                    """,
+                    (rjson, target_mid, channel_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE published_archive
+                    SET reactions_json = ?
+                    WHERE channel_post_id = ?
+                    """,
+                    (rjson, target_mid),
+                )
+        return updated_posts
+
+    # ---- API Usage & Budget Queries (R09) ----
 
     def reserve_usage(
         self,
@@ -887,9 +1177,9 @@ class EditorialDB:
                 """
                 INSERT INTO api_usage(
                     operation_id, post_id, kind, provider, model, status,
-                    estimated_usd, created_at, updated_at
+                    estimated_usd, is_estimated, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     operation_id,
@@ -910,19 +1200,31 @@ class EditorialDB:
         actual_usd: float,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        *,
+        is_estimated: bool = True,
     ) -> None:
         now = utc_now_iso()
         with self.transaction() as conn:
             conn.execute(
                 """
                 UPDATE api_usage
-                SET status = ?, actual_usd = ?, input_tokens = ?, output_tokens = ?, updated_at = ?
+                SET status = ?, actual_usd = ?, is_estimated = ?,
+                    input_tokens = ?, output_tokens = ?, updated_at = ?
                 WHERE operation_id = ?
                 """,
-                (str(UsageStatus.SETTLED), actual_usd, input_tokens, output_tokens, now, operation_id),
+                (
+                    str(UsageStatus.SETTLED),
+                    actual_usd,
+                    1 if is_estimated else 0,
+                    input_tokens,
+                    output_tokens,
+                    now,
+                    operation_id,
+                ),
             )
 
     def fail_usage(self, operation_id: str, error_text: str, actual_usd: float = 0.0) -> None:
+        """Use ONLY for confirmed non-billed errors (e.g. HTTP 400/401/403/422)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             conn.execute(
@@ -934,8 +1236,21 @@ class EditorialDB:
                 (str(UsageStatus.FAILED), actual_usd, error_text[:500], now, operation_id),
             )
 
+    def mark_usage_unknown(self, operation_id: str, error_text: str) -> None:
+        """Keep full conservative reserve on network timeout / 5xx until manual reconciliation (R09)."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE api_usage
+                SET status = ?, error_text = ?, updated_at = ?
+                WHERE operation_id = ?
+                """,
+                (str(UsageStatus.UNKNOWN_PENDING_RECONCILE), error_text[:500], now, operation_id),
+            )
+
     def get_monthly_spend_usd(self, year_month: str) -> float:
-        """Sum settled actual_usd + active reserved/aborted conservative estimates for YYYY-MM."""
+        """Sum settled + active reserved + unknown_pending_reconcile + aborted_on_restart."""
         prefix = f"{year_month}%"
         with self.connect() as conn:
             row = conn.execute(
@@ -943,7 +1258,8 @@ class EditorialDB:
                 SELECT COALESCE(SUM(
                     CASE
                         WHEN status = 'settled' THEN COALESCE(actual_usd, estimated_usd)
-                        WHEN status IN ('reserved', 'aborted_on_restart') THEN estimated_usd
+                        WHEN status IN ('reserved', 'unknown_pending_reconcile', 'aborted_on_restart')
+                            THEN estimated_usd
                         WHEN status = 'failed' THEN COALESCE(actual_usd, 0.0)
                         ELSE 0.0
                     END
@@ -962,7 +1278,8 @@ class EditorialDB:
                 SELECT COALESCE(SUM(
                     CASE
                         WHEN status = 'settled' THEN COALESCE(actual_usd, estimated_usd)
-                        WHEN status IN ('reserved', 'aborted_on_restart') THEN estimated_usd
+                        WHEN status IN ('reserved', 'unknown_pending_reconcile', 'aborted_on_restart')
+                            THEN estimated_usd
                         WHEN status = 'failed' THEN COALESCE(actual_usd, 0.0)
                         ELSE 0.0
                     END

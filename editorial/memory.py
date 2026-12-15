@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any
 
 from .db import EditorialDB
 from .models import MemoryCategory, MemoryScope
+
+logger = logging.getLogger("editorial.memory")
 
 TAG_RE = re.compile(r"#[A-Za-zА-Яа-яЁё0-9_]+")
 
@@ -56,6 +59,7 @@ class EditorialMemory:
     def __init__(self, db: EditorialDB, profile_path: Path):
         self.db = db
         self.profile_path = Path(profile_path)
+        self.profile_loaded_from_file: bool = False
         self._baseline_profile: dict[str, Any] = self._load_baseline_profile()
 
     def _load_baseline_profile(self) -> dict[str, Any]:
@@ -63,9 +67,15 @@ class EditorialMemory:
             try:
                 data = json.loads(self.profile_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    self.profile_loaded_from_file = True
                     return data
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to parse editorial profile %s: %s", self.profile_path, exc)
+        self.profile_loaded_from_file = False
+        logger.warning(
+            "Editorial profile file not found at %s — using generic fallback rules.",
+            self.profile_path,
+        )
         return {
             "channel_name": "25 лет стройки",
             "baseline_rules": list(BASELINE_AUTHOR_RULES),
@@ -81,7 +91,7 @@ class EditorialMemory:
     def baseline_profile(self) -> dict[str, Any]:
         return self._baseline_profile
 
-    def import_archive_snapshot(self, snapshot_path: Path) -> int:
+    def import_archive_snapshot(self, snapshot_path: Path, channel_id: str = "") -> int:
         """Import posts from local posts_snapshot.json into published_archive (idempotent)."""
         path = Path(snapshot_path)
         if not path.is_file():
@@ -95,7 +105,6 @@ class EditorialMemory:
                 continue
             text = str(item.get("text") or "").strip()
             pid = item.get("id")
-            # Skip service messages like "Channel created" / "pinned ..."
             if not text or len(text) < 80 or pid is None:
                 continue
             if text.startswith('"25 лет стройки" pinned') or text == "Channel created":
@@ -110,11 +119,14 @@ class EditorialMemory:
                 tags=tags,
                 views=views,
                 source="import",
+                channel_id=channel_id,
             )
             imported += 1
         return imported
 
-    def record_author_instruction(self, instruction: str, post_id: int | None = None) -> tuple[MemoryScope, int]:
+    def record_author_instruction(
+        self, instruction: str, post_id: int | None = None
+    ) -> tuple[MemoryScope, int]:
         scope = classify_feedback_scope(instruction)
         category = (
             MemoryCategory.PREFERENCE if scope == MemoryScope.GLOBAL else MemoryCategory.FEEDBACK
@@ -154,7 +166,6 @@ class EditorialMemory:
         """Assemble structured system context keeping baseline profile distinct from learned rules."""
         sections: list[str] = []
 
-        # 1. Baseline editorial profile (initial style & strict author rules)
         sections.append("## Базовый редакционный профиль")
         rules = self._baseline_profile.get("baseline_rules") or BASELINE_AUTHOR_RULES
         for r in rules:
@@ -166,8 +177,9 @@ class EditorialMemory:
         if open_threads:
             sections.append("Незавершённые сюжетные линии: " + "; ".join(open_threads))
 
-        # 2. Confirmed facts & learned global preferences (separate from baseline)
-        facts = self.db.get_memory_items(scope=str(MemoryScope.GLOBAL), category=str(MemoryCategory.FACT))
+        facts = self.db.get_memory_items(
+            scope=str(MemoryScope.GLOBAL), category=str(MemoryCategory.FACT)
+        )
         if facts:
             sections.append("\n## Подтверждённые факты автора")
             for f in facts:
@@ -181,21 +193,21 @@ class EditorialMemory:
             for p in prefs:
                 sections.append(f"- {p['content']}")
 
-        # 3. Post-scoped notes/feedback (do NOT leak to other posts)
         if post_id is not None:
             local_items = self.db.get_memory_items(scope=str(MemoryScope.POST_ONLY), post_id=post_id)
             if local_items:
-                sections.append("\n## Замечания и заметки только для этого поста")
+                sections.append("\n## Замечания, источники и заметки только для этого поста")
                 for it in local_items:
                     sections.append(f"- [{it['category']}] {it['content']}")
 
-        # 4. Published archive (anti-duplication & continuity)
         archive = self.db.list_archive(limit=max_archive)
         if archive:
             sections.append("\n## Архив уже вышедших публикаций (не повторять темы)")
             for a in archive:
                 first_line = a["text"].splitlines()[0][:110]
                 tags = " ".join(a.get("tags") or [])
-                sections.append(f"- #{a['channel_post_id']} ({a['published_at'][:10]}): {first_line} {tags}".strip())
+                sections.append(
+                    f"- #{a['channel_post_id']} ({a['published_at'][:10]}): {first_line} {tags}".strip()
+                )
 
         return "\n".join(sections)
