@@ -177,6 +177,23 @@ class EditorialMemory:
         if open_threads:
             sections.append("Незавершённые сюжетные линии: " + "; ".join(open_threads))
 
+        style_examples = self._baseline_profile.get("style_examples") or []
+        if style_examples:
+            sections.append(
+                "\n## Эталонные посты автора (ориентируйся на живой голос, ритм, глубину и лаконичность, "
+                "но НЕ копируй и НЕ повторяй их сюжеты; избегай учебных клише вроде «Практический вывод простой:» "
+                "и не вставляй обязательный вопрос читателям в каждый пост)"
+            )
+            for idx, ex in enumerate(style_examples[:3], start=1):
+                if isinstance(ex, dict):
+                    label = ex.get("label") or f"Образец {idx}"
+                    body = str(ex.get("text") or "").strip()
+                else:
+                    label = f"Образец {idx}"
+                    body = str(ex).strip()
+                if body:
+                    sections.append(f"### {label}\n{body}")
+
         facts = self.db.get_memory_items(
             scope=str(MemoryScope.GLOBAL), category=str(MemoryCategory.FACT)
         )
