@@ -409,3 +409,76 @@ class OpenAIProviders:
             cost_usd=cost,
             is_estimated=True,
         )
+
+
+def _extract_gemini_image_bytes(data: dict[str, Any]) -> bytes:
+    """Extract base64 image bytes from Gemini Interactions API response."""
+    out_img = data.get("output_image")
+    if isinstance(out_img, dict) and isinstance(out_img.get("data"), str) and out_img["data"]:
+        return base64.b64decode(out_img["data"])
+
+    for item in data.get("outputs") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "image" and isinstance(item.get("data"), str) and item["data"]:
+            return base64.b64decode(item["data"])
+        inline = item.get("inline_data") or item.get("inlineData")
+        if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+            return base64.b64decode(inline["data"])
+        for part in item.get("content") or item.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "image" and isinstance(part.get("data"), str) and part["data"]:
+                return base64.b64decode(part["data"])
+            p_inline = part.get("inline_data") or part.get("inlineData")
+            if isinstance(p_inline, dict) and isinstance(p_inline.get("data"), str) and p_inline["data"]:
+                return base64.b64decode(p_inline["data"])
+
+    raise RuntimeError("Gemini Interactions response did not contain image data")
+
+
+class GeminiImageProvider:
+    """Nano Banana image generation provider backed by Google Gemini Interactions REST API."""
+
+    def __init__(self, config: EditorialConfig, timeout_seconds: int = 120):
+        self.config = config
+        self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+
+    async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
+        if not self.config.gemini_api_key:
+            raise ConfirmedNoChargeError("GEMINI_API_KEY is not configured")
+        model = self.config.gemini_image_model
+        url = f"{self.config.gemini_base_url}/interactions"
+        headers = {
+            "x-goog-api-key": self.config.gemini_api_key,
+            "Content-Type": "application/json",
+            "Api-Revision": "2026-05-20",
+        }
+        payload = {
+            "model": model,
+            "input": prompt[:3500],
+            "response_format": {
+                "type": "image",
+                "aspect_ratio": "3:2",
+                "image_size": "2K",
+            },
+        }
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            async with session.post(url, headers=headers, json=payload) as resp:
+                data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(
+                        f"Gemini /interactions HTTP {resp.status}: {data}"
+                    )
+                if resp.status >= 400:
+                    raise RuntimeError(f"Gemini /interactions HTTP {resp.status}: {data}")
+        img_bytes = _extract_gemini_image_bytes(data)
+        # Nano Banana 2.1 / Pro 2K estimate (~$0.08–$0.14 per image)
+        est_cost = 0.14 if ("pro" in model.lower() or "banana-3" in model.lower()) else 0.08
+        return ImageResult(
+            image_bytes=img_bytes,
+            model=model,
+            revised_prompt=None,
+            cost_usd=est_cost,
+            is_estimated=True,
+        )

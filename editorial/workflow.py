@@ -65,6 +65,7 @@ class EditorialService:
         vision_provider: VisionProvider,
         speech_provider: SpeechProvider,
         search_provider: SearchProvider,
+        gemini_image_provider: ImageProvider | None = None,
     ):
         self.config = config
         self.db = db
@@ -75,6 +76,7 @@ class EditorialService:
         self.vision_provider = vision_provider
         self.speech_provider = speech_provider
         self.search_provider = search_provider
+        self.gemini_image_provider = gemini_image_provider
         self._post_locks: dict[int, asyncio.Lock] = {}
 
     def _lock_for(self, post_id: int) -> asyncio.Lock:
@@ -193,7 +195,98 @@ class EditorialService:
             self.budget.mark_unknown(reservation.operation_id, f"{type(exc).__name__}: {exc}")
             raise
 
-    # ---- Mode A: Autonomous editorial ----
+    # ---- Strict second-pass editor ("Злой редактор") ----
+
+    async def _polish_with_strict_editor(
+        self,
+        post_id: int,
+        draft_text: str,
+        *,
+        allow_personal_facts: bool,
+    ) -> tuple[str, bool]:
+        """Second-pass Astra editor that strips AI clichés and tightens rhythm to author's voice."""
+        if not self.config.enable_strict_editor or len((draft_text or "").strip()) < 80:
+            return draft_text, False
+        ctx = self.memory.build_prompt_context(post_id=post_id)
+        personal_guard = (
+            "Сохрани все факты из комментария автора, НЕ придумывай новых фактов биографии."
+            if allow_personal_facts
+            else "Это автономный пост БЕЗ комментария автора: категорически запрещено приписывать автору "
+            "выдуманный личный опыт, объекты или даты."
+        )
+        system_prompt = (
+            "Ты жёсткий, требовательный главный редактор канала «25 лет стройки».\n"
+            "Перед тобой черновик поста. Убери из него весь «нейросетевой привкус»:\n"
+            "1. Вырежи воду, банальные обобщения, канцелярщину и учебные заходы "
+            "(«Практический вывод простой:», «Главный вывод:», «Важно помнить, что…», «Не секрет, что…»).\n"
+            "2. Сохрани всю инженерную точность, конкретные цифры и реальные факты. "
+            f"{personal_guard}\n"
+            "3. Подгони ритм под эталонные посты автора: сильная первая строка, короткие живые абзацы "
+            "(иногда в одно ударное предложение), спокойная уверенность практика без пафоса.\n"
+            "4. Если вопрос в конце звучит вымученно или дежурно — безжалостно удали его, оставь сильную точку.\n"
+            "5. Верни ТОЛЬКО итоговый чистый текст поста (1200–1900 символов) с финальной строкой хештегов с 🔩, "
+            "без ссылок, без URL и без своих комментариев.\n\n"
+            + ctx
+        )
+        user_prompt = f"Отредактируй этот черновик до уровня лучшего авторского поста:\n\n{draft_text}"
+        polished, _cost, warn, _sources = await self._run_paid_text(
+            kind="text",
+            post_id=post_id,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            use_search=False,
+        )
+        return (polished or draft_text), warn
+
+    # ---- Mode A: Autonomous editorial (with 3-topic selector) ----
+
+    async def propose_topic_options(
+        self, actor_tg_id: int
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """Suggest 3 concrete, diverse topic options for owner to pick with one tap."""
+        self._require_owner(actor_tg_id)
+        ctx = self.memory.build_prompt_context()
+        system_prompt = (
+            "Ты главный редактор канала «25 лет стройки». Предложи ровно 3 сильные, конкретные и РАЗНЫЕ "
+            "темы для следующего выпуска с учётом архива и незавершённых линий канала (не повторяй архивные темы!):\n"
+            "1) Актуальный инженерный спор / частая дорогая ошибка на стыке стройплощадки и проекта КР в РФ;\n"
+            "2) Тема из связки «опыт стройки + Revit + ИИ» (развитие линии поста #25);\n"
+            "3) Практический разбор узла, приёмки работ, управления стройкой или этапа рубрики #МойДом.\n"
+            "Ориентируйся на практику РФ (СП, ГОСТ). Без ссылок и URL.\n"
+            "Формат ответа СТРОГО 3 строки:\n"
+            "ТЕМА 1: <короткий цепляющий заголовок до 55 симв.> | <1 короткая фраза, в чём острый угол>\n"
+            "ТЕМА 2: <короткий цепляющий заголовок до 55 симв.> | <1 короткая фраза, в чём острый угол>\n"
+            "ТЕМА 3: <короткий цепляющий заголовок до 55 симв.> | <1 короткая фраза, в чём острый угол>\n\n"
+            + ctx
+        )
+        user_prompt = "Предложи 3 лучшие свежие темы на выбор владельца канала."
+        raw, _cost, warn, _sources = await self._run_paid_text(
+            kind="text",
+            post_id=None,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            use_search=True,
+        )
+        options: list[tuple[str, str]] = []
+        for line in raw.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            upper = clean.upper()
+            if upper.startswith("ТЕМА") and ":" in clean:
+                payload = clean.split(":", 1)[1].strip()
+                if "|" in payload:
+                    title, angle = payload.split("|", 1)
+                    options.append((title.strip()[:65], angle.strip()[:140]))
+                elif payload:
+                    options.append((payload[:65], ""))
+        if not options:
+            options = [
+                ("Связка опыта стройки, Revit и ИИ на реальной задаче", "Продолжение линии поста #25"),
+                ("Тихая ошибка на стыке КР и инженерных сетей", "Что всплывает только после заливки"),
+                ("Приёмка монолита: на что смотреть до миксера", "Практический разбор узлов"),
+            ]
+        return options[:3], warn
 
     async def create_autonomous_post(
         self,
@@ -239,6 +332,10 @@ class EditorialService:
                 user_prompt=user_prompt,
                 use_search=True,
             )
+            draft_text, warn2 = await self._polish_with_strict_editor(
+                post.id, draft_text, allow_personal_facts=False
+            )
+            warn = warn or warn2
             if not topic_hint:
                 first_line = next((ln.strip() for ln in draft_text.splitlines() if ln.strip()), "")
                 if first_line:
@@ -357,6 +454,10 @@ class EditorialService:
                     user_prompt=user_prompt,
                     use_search=False,
                 )
+                text, warn2 = await self._polish_with_strict_editor(
+                    post_id, text, allow_personal_facts=bool(author_comment and author_comment.strip())
+                )
+                warn = warn or warn2
                 version = self.db.create_version(
                     post_id=post_id,
                     text=text,
@@ -444,6 +545,10 @@ class EditorialService:
                 use_search=False,
                 image_bytes_list=photo_bytes_for_model or None,
             )
+            draft_text, warn2 = await self._polish_with_strict_editor(
+                post.id, draft_text, allow_personal_facts=True
+            )
+            warn = warn or warn2
             version = self.db.create_version(
                 post_id=post.id,
                 text=draft_text,
@@ -577,8 +682,12 @@ class EditorialService:
         *,
         high_quality: bool = False,
         extra_instruction: str | None = None,
+        provider_name: str = "openai",
     ) -> tuple[PostRecord, PostVersionRecord, MediaRecord, list[str], bool]:
         self._require_owner(actor_tg_id)
+        use_gemini = provider_name == "gemini"
+        if use_gemini and (self.gemini_image_provider is None or not self.config.gemini_api_key):
+            raise ValueError("GEMINI_API_KEY не настроен для прямой генерации Nano Banana.")
         async with self._lock_for(post_id):
             post = self.db.get_post(post_id)
             current = self.db.get_active_version(post_id) if post else None
@@ -612,11 +721,18 @@ class EditorialService:
 
                 max_attempts = max(1, self.config.max_auto_image_attempts)
                 chosen_bytes: bytes | None = None
+                active_img_provider = self.gemini_image_provider if use_gemini else self.image_provider
+                assert active_img_provider is not None
                 chosen_model = (
-                    self.config.openai_image_model_hq
-                    if high_quality
-                    else self.config.openai_image_model_default
+                    self.config.gemini_image_model
+                    if use_gemini
+                    else (
+                        self.config.openai_image_model_hq
+                        if high_quality
+                        else self.config.openai_image_model_default
+                    )
                 )
+                billing_provider = "gemini" if use_gemini else "openai"
                 chosen_prompt = img_prompt
                 chosen_verdict = ""
                 issues: list[str] = []
@@ -625,13 +741,13 @@ class EditorialService:
                 for attempt in range(1, max_attempts + 1):
                     img_resv = await self.budget.reserve(
                         kind="image",
-                        provider="openai",
+                        provider=billing_provider,
                         model=chosen_model,
                         post_id=post_id,
                     )
                     warn = warn or img_resv.warning_triggered
                     try:
-                        img_res = await self.image_provider.generate_image(
+                        img_res = await active_img_provider.generate_image(
                             chosen_prompt, high_quality=high_quality
                         )
                         self.budget.settle(
@@ -690,7 +806,8 @@ class EditorialService:
 
                 assert chosen_bytes is not None
                 self.config.ensure_dirs()
-                fname = f"post_{post_id}_v{current.version_no + 1}_{uuid.uuid4().hex[:8]}.jpg"
+                ext = ".png" if chosen_bytes.startswith(b"\x89PNG") else ".jpg"
+                fname = f"post_{post_id}_v{current.version_no + 1}_{uuid.uuid4().hex[:8]}{ext}"
                 fpath = self.config.media_dir / fname
                 fpath.write_bytes(chosen_bytes)
 
@@ -698,7 +815,7 @@ class EditorialService:
                     post_id=post_id,
                     file_path=str(fpath),
                     media_type="photo",
-                    source_type="openai",
+                    source_type="gemini" if use_gemini else "openai",
                     prompt=chosen_prompt,
                     vision_verdict=chosen_verdict,
                     model_used=chosen_model,

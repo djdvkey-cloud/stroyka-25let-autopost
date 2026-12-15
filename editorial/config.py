@@ -29,6 +29,10 @@ class EditorialConfig:
     openai_image_model_default: str = "gpt-image-2.6-flare"
     openai_image_model_hq: str = "gpt-image-2.6-sunburst"
     openai_stt_model: str = "gpt-transcribe"
+    enable_strict_editor: bool = False
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_image_model: str = "gemini-nano-banana-2.1"
     max_output_tokens_text: int = 3200
     max_output_tokens_vision: int = 1600
     max_prompt_chars: int = 24000
@@ -113,6 +117,12 @@ class EditorialConfig:
                 "OPENAI_IMAGE_MODEL_HQ", "gpt-image-2.6-sunburst"
             ).strip(),
             openai_stt_model=os.getenv("OPENAI_STT_MODEL", "gpt-transcribe").strip(),
+            enable_strict_editor=_parse_bool(os.getenv("ENABLE_STRICT_EDITOR"), default=False),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_base_url=os.getenv(
+                "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+            ).rstrip("/"),
+            gemini_image_model=os.getenv("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1").strip(),
             max_output_tokens_text=int(os.getenv("MAX_OUTPUT_TOKENS_TEXT", "3200")),
             max_output_tokens_vision=int(os.getenv("MAX_OUTPUT_TOKENS_VISION", "1600")),
             max_prompt_chars=int(os.getenv("MAX_PROMPT_CHARS", "24000")),

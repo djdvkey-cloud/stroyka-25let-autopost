@@ -18,7 +18,7 @@ from editorial.budget import BudgetGuard
 from editorial.config import EditorialConfig
 from editorial.db import EditorialDB
 from editorial.memory import EditorialMemory
-from editorial.providers import OpenAIProviders
+from editorial.providers import GeminiImageProvider, OpenAIProviders
 from editorial.publisher import ChannelPublisher
 from editorial.workflow import EditorialService
 
@@ -53,6 +53,7 @@ async def run() -> None:
 
     budget = BudgetGuard(db, config)
     providers = OpenAIProviders(config)
+    gemini_images = GeminiImageProvider(config)
     service = EditorialService(
         config=config,
         db=db,
@@ -63,6 +64,7 @@ async def run() -> None:
         vision_provider=providers,
         speech_provider=providers,
         search_provider=providers,
+        gemini_image_provider=gemini_images,
     )
 
     bot = Bot(token=config.bot_token)

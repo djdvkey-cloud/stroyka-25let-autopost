@@ -174,6 +174,7 @@ def post_card_keyboard(
     has_test_channel: bool,
     *,
     allow_main_publish: bool = True,
+    has_gemini_image: bool = False,
 ) -> InlineKeyboardMarkup:
     pid = post.id
     vid = version.id
@@ -240,7 +241,16 @@ def post_card_keyboard(
             ],
             [
                 InlineKeyboardButton(
-                    text="🍌 Промпт Nano Banana", callback_data=f"ed:ext:{pid}:{vid}:nano_banana"
+                    text=(
+                        f"🍌 Фото Nano Banana (#{pid})"
+                        if has_gemini_image
+                        else "🍌 Промпт Nano Banana"
+                    ),
+                    callback_data=(
+                        f"ed:img_nb:{pid}:{vid}"
+                        if has_gemini_image
+                        else f"ed:ext:{pid}:{vid}:nano_banana"
+                    ),
                 ),
                 InlineKeyboardButton(
                     text="🎬 Сценарий Flow", callback_data=f"ed:ext:{pid}:{vid}:google_flow"
@@ -271,6 +281,7 @@ def build_editorial_router(
     router = Router()
     # R14: Store (action, post_id, expected_base_version_id) per owner chat.
     pending_input: dict[int, tuple[str, int | None, int | None]] = {}
+    topic_choices: dict[int, list[tuple[str, str]]] = {}
     background_tasks: set[asyncio.Task[Any]] = set()
 
     def is_owner_private(user_id: int | None, chat: Any) -> bool:
@@ -355,6 +366,7 @@ def build_editorial_router(
                 version,
                 has_test_channel=bool(config.test_channel_id),
                 allow_main_publish=config.allow_main_channel_publish,
+                has_gemini_image=bool(config.gemini_api_key and service.gemini_image_provider),
             ),
         )
 
@@ -389,14 +401,21 @@ def build_editorial_router(
     async def send_budget_view() -> None:
         owner_chat = config.owner_tg_id
         s = budget.get_summary()
+        strict_flag = "включён (2-й проход)" if config.enable_strict_editor else "отключён"
+        nb_flag = (
+            f"подключён ({config.gemini_image_model})"
+            if config.gemini_api_key
+            else "режим промптов (нужен GEMINI_API_KEY)"
+        )
         await bot.send_message(
             owner_chat,
             "💰 Оценочный бюджет и модели (v0.1)\n"
             f"Расход за месяц (оценка): ~${s['monthly_spend_usd']:.2f} / ${s['monthly_limit_usd']:.2f}\n"
             f"Порог предупреждения: ${s['warn_threshold_usd']:.2f}\n"
-            "*(Рекомендуется дополнительно задать жёсткий лимит в OpenAI Dashboard.)*\n"
             f"Текст/Vision: {config.openai_text_model}\n"
-            f"Фото: {config.openai_image_model_default} (HQ: {config.openai_image_model_hq})\n"
+            f"Злой редактор: {strict_flag}\n"
+            f"Фото OpenAI: {config.openai_image_model_default} (HQ: {config.openai_image_model_hq})\n"
+            f"Nano Banana: {nb_flag}\n"
             f"Речь: {config.openai_stt_model}",
             reply_markup=main_menu_keyboard(),
         )
@@ -527,12 +546,73 @@ def build_editorial_router(
             return
 
         if action == "new_auto":
-            await query.answer("Запускаю автономную подготовку…")
-            await bot.send_message(owner_chat, "🤖 Готовлю автономный материал…")
+            await query.answer("Подбираю 3 сильные темы…")
+            await bot.send_message(owner_chat, "🤖 Ищу 3 свежие темы для канала…")
 
-            async def _job() -> None:
+            async def _propose() -> None:
                 try:
-                    post, ver, warn = await service.create_autonomous_post(uid)
+                    options, warn = await service.propose_topic_options(uid)
+                    topic_choices[uid] = options
+                    lines = ["🎯 Выберите тему для следующего поста:\n"]
+                    rows: list[list[InlineKeyboardButton]] = []
+                    nums = ["1️⃣", "2️⃣", "3️⃣"]
+                    for idx, (title, angle) in enumerate(options):
+                        badge = nums[idx] if idx < len(nums) else f"{idx + 1}."
+                        lines.append(f"{badge} {title}" + (f"\n   — {angle}" if angle else ""))
+                        rows.append(
+                            [
+                                InlineKeyboardButton(
+                                    text=f"{badge} {title[:44]}",
+                                    callback_data=f"ed:pick_topic:{idx}",
+                                )
+                            ]
+                        )
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                text="🔄 Другие 3 темы", callback_data="ed:new_auto"
+                            ),
+                            InlineKeyboardButton(text="⬅️ Меню", callback_data="ed:menu"),
+                        ]
+                    )
+                    lines.append(
+                        "\nНажмите на тему — сразу напишу пост и прогоню через строгого редактора."
+                    )
+                    await bot.send_message(
+                        owner_chat,
+                        "\n".join(lines),
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    )
+                    if warn:
+                        await bot.send_message(
+                            owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                        )
+                except (BudgetExceededError, OperationBusyError, Exception) as exc:
+                    await bot.send_message(owner_chat, f"❌ Не удалось подобрать темы: {exc}")
+
+            spawn(_propose())
+            return
+
+        if action == "pick_topic" and len(parts) >= 3:
+            idx = int(parts[2])
+            choices = topic_choices.get(uid) or []
+            if idx < 0 or idx >= len(choices):
+                await query.answer("Список тем устарел — нажмите «Автономный пост» ещё раз.", show_alert=True)
+                return
+            title, angle = choices[idx]
+            hint = f"{title}. Угол: {angle}" if angle else title
+            await query.answer("Пишу пост…")
+            editor_note = " + правка строгим редактором" if config.enable_strict_editor else ""
+            await bot.send_message(
+                owner_chat,
+                f"✍️ Пишу пост по теме «{title}»{editor_note}…",
+            )
+
+            async def _write_picked() -> None:
+                try:
+                    post, ver, warn = await service.create_autonomous_post(uid, topic_hint=hint)
+                    db.update_post_topic(post.id, title)
+                    post = db.get_post(post.id) or post
                     await send_post_preview(post, ver)
                     if warn:
                         await bot.send_message(
@@ -541,7 +621,7 @@ def build_editorial_router(
                 except (BudgetExceededError, OperationBusyError, Exception) as exc:
                     await bot.send_message(owner_chat, f"❌ Не удалось подготовить пост: {exc}")
 
-            spawn(_job())
+            spawn(_write_picked())
             return
 
         if action == "new_verdict":
@@ -758,17 +838,20 @@ def build_editorial_router(
 
         if action == "img":
             hq = len(parts) > 4 and parts[4] == "hq"
+            img_model_name = (
+                config.openai_image_model_hq if hq else config.openai_image_model_default
+            )
             await query.answer("Генерирую иллюстрацию…")
             await bot.send_message(
                 owner_chat,
                 f"🖼 Генерирую иллюстрацию для поста #{post_id} "
-                f"({'Sunburst HQ' if hq else 'Flare'}) и проверяю достоверность…",
+                f"({img_model_name}) и проверяю достоверность…",
             )
 
             async def _img() -> None:
                 try:
                     upd, ver, _media, issues, warn = await service.generate_illustration(
-                        uid, post_id, high_quality=hq
+                        uid, post_id, high_quality=hq, provider_name="openai"
                     )
                     await send_post_preview(upd, ver)
                     if issues:
@@ -783,6 +866,36 @@ def build_editorial_router(
                     await bot.send_message(owner_chat, f"❌ Не удалось создать изображение: {exc}")
 
             spawn(_img())
+            return
+
+        if action == "img_nb":
+            await query.answer("Генерирую через Nano Banana…")
+            await bot.send_message(
+                owner_chat,
+                f"🍌 Генерирую иллюстрацию для поста #{post_id} "
+                f"через Nano Banana ({config.gemini_image_model}) и проверяю достоверность…",
+            )
+
+            async def _img_nb() -> None:
+                try:
+                    upd, ver, _media, issues, warn = await service.generate_illustration(
+                        uid, post_id, high_quality=False, provider_name="gemini"
+                    )
+                    await send_post_preview(upd, ver)
+                    if issues:
+                        await bot.send_message(
+                            owner_chat, "🔍 Замечания vision-контроля: " + "; ".join(issues)
+                        )
+                    if warn:
+                        await bot.send_message(
+                            owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                        )
+                except Exception as exc:
+                    await bot.send_message(
+                        owner_chat, f"❌ Не удалось создать изображение в Nano Banana: {exc}"
+                    )
+
+            spawn(_img_nb())
             return
 
         if action == "ext":

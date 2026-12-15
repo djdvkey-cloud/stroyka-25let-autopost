@@ -878,6 +878,89 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.db.list_posts(limit=50)), before_posts)
         slash_msg.answer.assert_awaited()
 
+    async def test_20_strict_editor_topic_options_and_gemini_nano_banana(self) -> None:
+        from dataclasses import replace
+        from editorial.bot import post_card_keyboard
+        from editorial.providers import ImageResult, _extract_gemini_image_bytes
+
+        # 1. Strict second-pass editor runs when enabled
+        strict_cfg = replace(
+            self.config,
+            enable_strict_editor=True,
+            gemini_api_key="AIza-fake-test",
+            gemini_image_model="gemini-nano-banana-2.1",
+        )
+
+        class FakeGeminiImg:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
+                self.calls += 1
+                return ImageResult(
+                    image_bytes=b"\x89PNG\r\n\x1a\nfake-nano-banana",
+                    model="gemini-nano-banana-2.1",
+                    cost_usd=0.08,
+                )
+
+        gem = FakeGeminiImg()
+        strict_svc = EditorialService(
+            config=strict_cfg,
+            db=self.db,
+            memory=self.memory,
+            budget=self.budget,
+            text_provider=self.providers,
+            image_provider=self.providers,
+            vision_provider=self.providers,
+            speech_provider=self.providers,
+            search_provider=self.providers,
+            gemini_image_provider=gem,
+        )
+
+        # 2. 3-topic selector parses 3 structured options
+        self.providers.next_text = (
+            "ТЕМА 1: Ошибки примыкания монолита | Что не видно в 3D-модели\n"
+            "ТЕМА 2: Revit и ИИ на реальном проекте КР | Продолжение #25\n"
+            "ТЕМА 3: Приёмка арматуры перед заливкой | Четыре точки контроля"
+        )
+        options, _w = await strict_svc.propose_topic_options(self.owner_id)
+        self.assertEqual(len(options), 3)
+        self.assertEqual(options[1][0], "Revit и ИИ на реальном проекте КР")
+
+        # 3. Strict editor invokes second text pass on autonomous draft
+        self.providers.next_text = "Живой отполированный пост без воды и канцелярщины, длиной больше восьмидесяти символов для проверки второго прохода."
+        before_gen = len(self.providers.text_calls)
+        p, v, _ = await strict_svc.create_autonomous_post(self.owner_id, topic_hint="Тест редактора")
+        self.assertEqual(len(self.providers.text_calls), before_gen + 1)
+        self.assertIn("Живой отполированный пост", v.text)
+
+        # 4. Nano Banana direct image generation + Vision review + PNG detection
+        self.providers.vision_sequence = [
+            VisionResult(approved=True, issues=[], improved_prompt=None, model="gpt-6.3-astra", cost_usd=0.02)
+        ]
+        upd, v2, media, issues, _ = await strict_svc.generate_illustration(
+            self.owner_id, p.id, provider_name="gemini"
+        )
+        self.assertEqual(gem.calls, 1)
+        self.assertEqual(media.source_type, "gemini")
+        self.assertEqual(media.model_used, "gemini-nano-banana-2.1")
+        self.assertTrue(media.file_path.endswith(".png"))
+        self.assertEqual(issues, [])
+
+        # Keyboard shows direct Nano Banana button when GEMINI_API_KEY is configured
+        kb = post_card_keyboard(upd, v2, has_test_channel=True, has_gemini_image=True)
+        cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertIn(f"ed:img_nb:{upd.id}:{v2.id}", cbs)
+
+        # Gemini REST extractor handles both output_image and outputs[] formats
+        import base64
+        sample = base64.b64encode(b"img-bytes").decode("ascii")
+        self.assertEqual(_extract_gemini_image_bytes({"output_image": {"data": sample}}), b"img-bytes")
+        self.assertEqual(
+            _extract_gemini_image_bytes({"outputs": [{"type": "image", "data": sample}]}),
+            b"img-bytes",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
