@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+
+# Private editorial data, SQLite databases, archives and user media (public repo!)
+data/
+/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+posts_snapshot.json
+editorial_profile.json
+*profile*.local.json
+backups/
+drafts/
+local_media/
+*.local.*

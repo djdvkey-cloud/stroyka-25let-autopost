@@ -1,0 +1,692 @@
+"""Editorial orchestration: 3 creation modes, image review loop, Nano Banana/Flow prompts, approval guard."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+from pathlib import Path
+import uuid
+
+from .budget import BudgetGuard
+from .config import EditorialConfig
+from .db import EditorialDB
+from .memory import EditorialMemory
+from .models import (
+    DeliveryMode,
+    EditorialMode,
+    MediaRecord,
+    MemoryScope,
+    PostRecord,
+    PostStatus,
+    PostVersionRecord,
+    TELEGRAM_MESSAGE_LIMIT,
+    classify_delivery_mode,
+)
+from .providers import (
+    ImageProvider,
+    SearchProvider,
+    SpeechProvider,
+    TextProvider,
+    VisionProvider,
+)
+
+
+class PermissionDeniedError(PermissionError):
+    """Raised when a non-owner Telegram user attempts an author-only action."""
+
+
+class OperationBusyError(RuntimeError):
+    """Raised when another background operation is already running on the same post."""
+
+
+class ContentTooLongError(ValueError):
+    """Raised when trying to approve a post exceeding Telegram's 4096-character limit."""
+
+
+class EditorialService:
+    """Pure Python orchestration over Responses/Images/Transcribe APIs.
+
+    NOTE: This service intentionally has NO reference to ChannelPublisher or Telegram
+    sending APIs — LLMs cannot publish directly by architecture.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: EditorialConfig,
+        db: EditorialDB,
+        memory: EditorialMemory,
+        budget: BudgetGuard,
+        text_provider: TextProvider,
+        image_provider: ImageProvider,
+        vision_provider: VisionProvider,
+        speech_provider: SpeechProvider,
+        search_provider: SearchProvider,
+    ):
+        self.config = config
+        self.db = db
+        self.memory = memory
+        self.budget = budget
+        self.text_provider = text_provider
+        self.image_provider = image_provider
+        self.vision_provider = vision_provider
+        self.speech_provider = speech_provider
+        self.search_provider = search_provider
+        self._post_locks: dict[int, asyncio.Lock] = {}
+
+    def _lock_for(self, post_id: int) -> asyncio.Lock:
+        lock = self._post_locks.get(post_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._post_locks[post_id] = lock
+        return lock
+
+    def _require_owner(self, actor_tg_id: int) -> None:
+        if self.config.owner_tg_id <= 0 or actor_tg_id != self.config.owner_tg_id:
+            raise PermissionDeniedError("Только владелец канала может выполнять это действие.")
+
+    def next_publish_slot(self, after: datetime | None = None) -> str:
+        """Compute next Tuesday/Friday 19:00 slot in configured timezone (ISO-8601)."""
+        tz = self.config.tz
+        now = (after or datetime.now(tz)).astimezone(tz)
+        taken = {
+            p.scheduled_at
+            for p in self.db.list_posts(statuses=[str(PostStatus.SCHEDULED)], limit=50)
+            if p.scheduled_at
+        }
+        candidate_day = now.date()
+        for day_offset in range(0, 45):
+            day = candidate_day + timedelta(days=day_offset)
+            if day.weekday() not in self.config.publish_weekdays:
+                continue
+            slot_dt = datetime(
+                day.year,
+                day.month,
+                day.day,
+                self.config.publish_hour,
+                self.config.publish_minute,
+                tzinfo=tz,
+            )
+            if slot_dt <= now + timedelta(minutes=5):
+                continue
+            iso = slot_dt.isoformat()
+            if iso not in taken:
+                return iso
+        fallback = (now + timedelta(days=1)).replace(
+            hour=self.config.publish_hour, minute=self.config.publish_minute, second=0, microsecond=0
+        )
+        return fallback.isoformat()
+
+    async def _run_paid_text(
+        self,
+        *,
+        kind: str,
+        post_id: int | None,
+        system_prompt: str,
+        user_prompt: str,
+        use_search: bool = False,
+    ) -> tuple[str, float, bool]:
+        model = self.config.openai_text_model
+        reservation = await self.budget.reserve(
+            kind="search" if use_search else kind,
+            provider="openai",
+            model=model,
+            post_id=post_id,
+        )
+        try:
+            if use_search:
+                res = await self.search_provider.research(system_prompt, user_prompt)
+            else:
+                res = await self.text_provider.generate(system_prompt, user_prompt)
+            self.budget.settle(
+                reservation.operation_id,
+                actual_usd=res.cost_usd,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+            )
+            return res.text, res.cost_usd, reservation.warning_triggered
+        except Exception as exc:
+            self.budget.fail(reservation.operation_id, str(exc), actual_usd=0.0)
+            raise
+
+    async def transcribe_voice(
+        self, actor_tg_id: int, audio_bytes: bytes, post_id: int | None = None
+    ) -> str:
+        self._require_owner(actor_tg_id)
+        reservation = await self.budget.reserve(
+            kind="stt",
+            provider="openai",
+            model=self.config.openai_stt_model,
+            post_id=post_id,
+        )
+        try:
+            res = await self.speech_provider.transcribe(audio_bytes)
+            self.budget.settle(reservation.operation_id, actual_usd=res.cost_usd)
+            return res.text
+        except Exception as exc:
+            self.budget.fail(reservation.operation_id, str(exc), actual_usd=0.0)
+            raise
+
+    # ---- Mode A: Autonomous editorial ----
+
+    async def create_autonomous_post(
+        self,
+        actor_tg_id: int,
+        topic_hint: str | None = None,
+        target_channel: str | None = None,
+    ) -> tuple[PostRecord, PostVersionRecord, bool]:
+        self._require_owner(actor_tg_id)
+        topic = (topic_hint or "Автономная тема редакции").strip()
+        post = self.db.create_post(
+            topic=topic,
+            mode=str(EditorialMode.AUTONOMOUS),
+            status=str(PostStatus.DRAFT),
+            target_channel=target_channel or self.config.channel_id,
+        )
+        op_id = f"auto-{uuid.uuid4().hex[:12]}"
+        if not self.db.start_operation(post.id, op_id, "autonomous_draft"):
+            raise OperationBusyError("Операция уже выполняется для этого поста.")
+        try:
+            ctx = self.memory.build_prompt_context(post_id=post.id)
+            system_prompt = (
+                "Ты главный редактор авторского Telegram-канала «25 лет стройки».\n"
+                "РЕЖИМ: Автономная редакция (без нового комментария автора).\n"
+                "ЗАПРЕЩЕНО придумывать личный опыт, вымышленные объекты, даты и позицию автора. "
+                "Пиши честный, содержательный инженерно-аналитический разбор по теме.\n\n"
+                + ctx
+            )
+            user_prompt = (
+                f"Подготовь готовый пост для канала «25 лет стройки».\n"
+                f"Ориентир темы: {topic}.\n"
+                "Ориентируйся на длину 1200–1850 символов (не более 3800 символов), короткие абзацы, "
+                "практический вывод, вопрос читателям и 2–3 уместных хештега."
+            )
+            draft_text, _cost, warn = await self._run_paid_text(
+                kind="text",
+                post_id=post.id,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                use_search=True,
+            )
+            version = self.db.create_version(
+                post_id=post.id,
+                text=draft_text,
+                media_ids=[],
+                mode=str(EditorialMode.AUTONOMOUS),
+                prompt_used=user_prompt,
+                new_status=str(PostStatus.AWAITING_APPROVAL),
+            )
+            updated = self.db.get_post(post.id)
+            assert updated is not None
+            return updated, version, warn
+        except Exception as exc:
+            self.db.update_post_status(post.id, str(PostStatus.FAILED), delivery_error=str(exc))
+            raise
+        finally:
+            self.db.finish_operation(post.id, op_id)
+
+    # ---- Mode B: Expert Verdict (15-sec voice) ----
+
+    async def propose_verdict_topic(
+        self, actor_tg_id: int, topic_hint: str | None = None
+    ) -> tuple[PostRecord, str, bool]:
+        self._require_owner(actor_tg_id)
+        ctx = self.memory.build_prompt_context()
+        system_prompt = (
+            "Ты редактор канала «25 лет стройки». Предложи 1 острую, живую тему и ровно 1 короткий "
+            "вопрос автору на 15 секунд голосового ответа. Не повторяй архивные темы.\n"
+            "Формат ответа строго в 2 строки:\n"
+            "ТЕМА: <короткий заголовок>\n"
+            "ВОПРОС: <один точный вопрос практику>\n\n"
+            + ctx
+        )
+        user_prompt = (
+            f"Подбери тему и вопрос. Подсказка: {topic_hint}"
+            if topic_hint
+            else "Подбери лучшую тему для ближайшего выпуска с учётом незавершённых линий канала."
+        )
+        raw, _cost, warn = await self._run_paid_text(
+            kind="text",
+            post_id=None,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            use_search=True,
+        )
+        topic = topic_hint or "Инженерный разбор"
+        question = raw
+        for line in raw.splitlines():
+            if line.upper().startswith("ТЕМА:"):
+                topic = line.split(":", 1)[1].strip() or topic
+            elif line.upper().startswith("ВОПРОС:"):
+                question = line.split(":", 1)[1].strip() or question
+        post = self.db.create_post(
+            topic=topic,
+            mode=str(EditorialMode.VERDICT),
+            status=str(PostStatus.IDEA),
+            target_channel=self.config.channel_id,
+            verdict_question=question,
+        )
+        return post, question, warn
+
+    async def complete_verdict_post(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        author_comment: str | None = None,
+    ) -> tuple[PostRecord, PostVersionRecord, bool]:
+        """Turn author's 15-sec verdict into a post; if no comment, build neutral analytical fallback."""
+        self._require_owner(actor_tg_id)
+        post = self.db.get_post(post_id)
+        if not post:
+            raise ValueError(f"Post {post_id} not found")
+
+        async with self._lock_for(post_id):
+            op_id = f"verdict-{uuid.uuid4().hex[:12]}"
+            if not self.db.start_operation(post_id, op_id, "verdict_draft"):
+                raise OperationBusyError("Операция уже выполняется для этого поста.")
+            try:
+                if author_comment and author_comment.strip():
+                    self.memory.add_author_note(author_comment.strip(), post_id=post_id)
+                    mode_note = (
+                        "РЕЖИМ: Экспертный вердикт. Опирайся строго на комментарий автора ниже; "
+                        "не придумывай фактов, которых нет в комментарии и базе подтверждённых фактов."
+                    )
+                    user_prompt = (
+                        f"Тема: {post.topic}\n"
+                        f"Вопрос: {post.verdict_question or '-'}\n"
+                        f"Комментарий автора: {author_comment.strip()}\n"
+                        "Напиши готовый пост в стиле канала (1200–1850 символов)."
+                    )
+                else:
+                    mode_note = (
+                        "РЕЖИМ: Автономный резерв без ответа автора. "
+                        "ЗАПРЕЩЕНО придумывать личный опыт, факты биографии и позицию автора. "
+                        "Сделай нейтральный, полезный аналитический разбор."
+                    )
+                    user_prompt = (
+                        f"Тема: {post.topic}\n"
+                        "Автор не оставил комментарий — напиши нейтральную аналитическую версию "
+                        "в спокойном инженерном стиле без выдуманного личного опыта."
+                    )
+                ctx = self.memory.build_prompt_context(post_id=post_id)
+                text, _cost, warn = await self._run_paid_text(
+                    kind="text",
+                    post_id=post_id,
+                    system_prompt=f"{mode_note}\n\n{ctx}",
+                    user_prompt=user_prompt,
+                    use_search=False,
+                )
+                version = self.db.create_version(
+                    post_id=post_id,
+                    text=text,
+                    media_ids=[],
+                    mode=str(EditorialMode.VERDICT),
+                    prompt_used=user_prompt,
+                    new_status=str(PostStatus.AWAITING_APPROVAL),
+                )
+                updated = self.db.get_post(post_id)
+                assert updated is not None
+                return updated, version, warn
+            finally:
+                self.db.finish_operation(post_id, op_id)
+
+    # ---- Mode C: Author Initiative ----
+
+    async def create_initiative_post(
+        self,
+        actor_tg_id: int,
+        raw_input: str,
+        user_media: list[tuple[str, str, str | None]] | None = None,
+        target_channel: str | None = None,
+    ) -> tuple[PostRecord, PostVersionRecord, bool]:
+        """Author sends voice/text/photo/video/link -> polished draft in channel style."""
+        self._require_owner(actor_tg_id)
+        topic = (raw_input.strip().splitlines()[0][:80] if raw_input.strip() else "Авторская заметка")
+        post = self.db.create_post(
+            topic=topic,
+            mode=str(EditorialMode.INITIATIVE),
+            status=str(PostStatus.DRAFT),
+            target_channel=target_channel or self.config.channel_id,
+        )
+        media_ids: list[int] = []
+        for file_path, media_type, tg_file_id in user_media or []:
+            src = "user_video" if media_type == "video" else "user_photo"
+            m = self.db.add_media(
+                post_id=post.id,
+                file_path=file_path,
+                media_type=media_type,
+                source_type=src,
+                telegram_file_id=tg_file_id,
+            )
+            media_ids.append(m.id)
+
+        self.memory.add_author_note(raw_input, post_id=post.id)
+
+        op_id = f"init-{uuid.uuid4().hex[:12]}"
+        if not self.db.start_operation(post.id, op_id, "initiative_draft"):
+            raise OperationBusyError("Операция уже выполняется для этого поста.")
+        try:
+            ctx = self.memory.build_prompt_context(post_id=post.id)
+            system_prompt = (
+                "Ты литературный редактор канала «25 лет стройки».\n"
+                "РЕЖИМ: Авторская инициатива. Преврати сырую заметку автора в цельный пост, "
+                "сохранив все реальные факты, интонацию и позицию автора. Ничего не выдумывай.\n\n"
+                + ctx
+            )
+            user_prompt = f"Исходная заметка автора:\n{raw_input.strip()}\n\nСобери готовый пост."
+            draft_text, _cost, warn = await self._run_paid_text(
+                kind="text",
+                post_id=post.id,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                use_search=False,
+            )
+            version = self.db.create_version(
+                post_id=post.id,
+                text=draft_text,
+                media_ids=media_ids,
+                mode=str(EditorialMode.INITIATIVE),
+                prompt_used=user_prompt,
+                new_status=str(PostStatus.AWAITING_APPROVAL),
+            )
+            updated = self.db.get_post(post.id)
+            assert updated is not None
+            return updated, version, warn
+        finally:
+            self.db.finish_operation(post.id, op_id)
+
+    # ---- Revisions & Author Media (invalidate prior approval!) ----
+
+    async def revise_post_text(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        instruction: str,
+    ) -> tuple[PostRecord, PostVersionRecord, MemoryScope, bool]:
+        """Apply text/voice instruction, record memory scope, create new unapproved version."""
+        self._require_owner(actor_tg_id)
+        async with self._lock_for(post_id):
+            post = self.db.get_post(post_id)
+            if not post:
+                raise ValueError(f"Post {post_id} not found")
+            current = self.db.get_active_version(post_id)
+            if not current:
+                raise ValueError("У поста ещё нет текста для правки.")
+
+            scope, _mem_id = self.memory.record_author_instruction(instruction, post_id=post_id)
+            op_id = f"rev-{uuid.uuid4().hex[:12]}"
+            if not self.db.start_operation(post_id, op_id, "revise_text"):
+                raise OperationBusyError("Операция уже выполняется для этого поста.")
+            try:
+                ctx = self.memory.build_prompt_context(post_id=post_id)
+                system_prompt = (
+                    "Ты редактор канала «25 лет стройки». Внеси правку автора в текущий текст, "
+                    "сохранив факты и стиль канала.\n\n" + ctx
+                )
+                user_prompt = (
+                    f"Текущая версия текста:\n{current.text}\n\n"
+                    f"Правка автора: {instruction.strip()}\n\n"
+                    "Верни только обновлённый полный текст поста."
+                )
+                revised, _cost, warn = await self._run_paid_text(
+                    kind="text",
+                    post_id=post_id,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    use_search=False,
+                )
+                new_v = self.db.create_version(
+                    post_id=post_id,
+                    text=revised,
+                    media_ids=list(current.media_ids),
+                    mode=post.mode,
+                    prompt_used=instruction,
+                    new_status=str(PostStatus.AWAITING_APPROVAL),
+                )
+                updated = self.db.get_post(post_id)
+                assert updated is not None
+                return updated, new_v, scope, warn
+            finally:
+                self.db.finish_operation(post_id, op_id)
+
+    def attach_user_media(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        file_path: str,
+        media_type: str,
+        telegram_file_id: str | None = None,
+        replace_existing: bool = False,
+    ) -> tuple[PostRecord, PostVersionRecord, MediaRecord]:
+        """Attach user photo/video (free of API cost, works even at $15 budget cap!)."""
+        self._require_owner(actor_tg_id)
+        post = self.db.get_post(post_id)
+        current = self.db.get_active_version(post_id) if post else None
+        if not post or not current:
+            raise ValueError(f"Post {post_id} has no active version")
+        src = "user_video" if media_type == "video" else "user_photo"
+        media = self.db.add_media(
+            post_id=post_id,
+            file_path=file_path,
+            media_type=media_type,
+            source_type=src,
+            telegram_file_id=telegram_file_id,
+        )
+        new_media_ids = [media.id] if replace_existing else [*current.media_ids, media.id]
+        new_v = self.db.create_version(
+            post_id=post_id,
+            text=current.text,
+            media_ids=new_media_ids,
+            mode=post.mode,
+            prompt_used="attach_user_media",
+            new_status=str(PostStatus.AWAITING_APPROVAL),
+        )
+        updated = self.db.get_post(post_id)
+        assert updated is not None
+        return updated, new_v, media
+
+    # ---- Image generation with Vision review loop (max 2 auto attempts, Flare default) ----
+
+    async def generate_illustration(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        *,
+        high_quality: bool = False,
+        extra_instruction: str | None = None,
+    ) -> tuple[PostRecord, PostVersionRecord, MediaRecord, list[str], bool]:
+        self._require_owner(actor_tg_id)
+        async with self._lock_for(post_id):
+            post = self.db.get_post(post_id)
+            current = self.db.get_active_version(post_id) if post else None
+            if not post or not current:
+                raise ValueError(f"Post {post_id} has no active version")
+
+            op_id = f"img-{uuid.uuid4().hex[:12]}"
+            if not self.db.start_operation(post_id, op_id, "generate_image"):
+                raise OperationBusyError("Операция уже выполняется для этого поста.")
+            try:
+                # Step 1: Compose realistic engineering image prompt
+                prompt_sys = (
+                    "Ты фоторедактор строительного канала. Составь один детальный промпт на "
+                    "английском для фотореалистичной иллюстрации без текста/надписей на кадре. "
+                    "Строгая строительная достоверность (российская стройка/инженерия, реальная "
+                    "опалубка/арматура/СИЗ). Не выдавай иллюстрацию за архивное фото."
+                )
+                prompt_user = f"Текст поста:\n{current.text}"
+                if extra_instruction:
+                    prompt_user += f"\nПожелание автора к изображению: {extra_instruction}"
+                img_prompt, _c, warn = await self._run_paid_text(
+                    kind="text",
+                    post_id=post_id,
+                    system_prompt=prompt_sys,
+                    user_prompt=prompt_user,
+                    use_search=False,
+                )
+
+                # Step 2: Up to config.max_auto_image_attempts (default 2) total attempts
+                max_attempts = max(1, self.config.max_auto_image_attempts)
+                chosen_bytes: bytes | None = None
+                chosen_model = (
+                    self.config.openai_image_model_hq
+                    if high_quality
+                    else self.config.openai_image_model_default
+                )
+                chosen_prompt = img_prompt
+                chosen_verdict = ""
+                issues: list[str] = []
+
+                for attempt in range(1, max_attempts + 1):
+                    img_resv = await self.budget.reserve(
+                        kind="image",
+                        provider="openai",
+                        model=chosen_model,
+                        post_id=post_id,
+                    )
+                    warn = warn or img_resv.warning_triggered
+                    try:
+                        img_res = await self.image_provider.generate_image(
+                            chosen_prompt, high_quality=high_quality
+                        )
+                        self.budget.settle(img_resv.operation_id, actual_usd=img_res.cost_usd)
+                    except Exception as exc:
+                        self.budget.fail(img_resv.operation_id, str(exc), actual_usd=0.0)
+                        raise
+
+                    chosen_bytes = img_res.image_bytes
+                    chosen_model = img_res.model
+
+                    # Vision inspection
+                    vis_resv = await self.budget.reserve(
+                        kind="vision",
+                        provider="openai",
+                        model=self.config.openai_vision_model,
+                        post_id=post_id,
+                    )
+                    warn = warn or vis_resv.warning_triggered
+                    try:
+                        vis_res = await self.vision_provider.inspect_image(
+                            chosen_bytes, current.text, chosen_prompt
+                        )
+                        self.budget.settle(
+                            vis_resv.operation_id,
+                            actual_usd=vis_res.cost_usd,
+                            input_tokens=vis_res.input_tokens,
+                            output_tokens=vis_res.output_tokens,
+                        )
+                    except Exception as exc:
+                        self.budget.fail(vis_resv.operation_id, str(exc), actual_usd=0.0)
+                        raise
+
+                    issues = vis_res.issues
+                    chosen_verdict = (
+                        "OK" if vis_res.approved else "; ".join(vis_res.issues) or "Needs review"
+                    )
+                    if vis_res.approved:
+                        break
+                    if attempt < max_attempts and vis_res.improved_prompt:
+                        chosen_prompt = vis_res.improved_prompt
+
+                assert chosen_bytes is not None
+                self.config.ensure_dirs()
+                fname = f"post_{post_id}_v{current.version_no + 1}_{uuid.uuid4().hex[:8]}.jpg"
+                fpath = self.config.media_dir / fname
+                fpath.write_bytes(chosen_bytes)
+
+                media = self.db.add_media(
+                    post_id=post_id,
+                    file_path=str(fpath),
+                    media_type="photo",
+                    source_type="openai",
+                    prompt=chosen_prompt,
+                    vision_verdict=chosen_verdict,
+                    model_used=chosen_model,
+                    cost_usd=0.20 if high_quality else 0.06,
+                )
+                new_v = self.db.create_version(
+                    post_id=post_id,
+                    text=current.text,
+                    media_ids=[media.id],
+                    mode=post.mode,
+                    prompt_used=chosen_prompt,
+                    new_status=str(PostStatus.AWAITING_APPROVAL),
+                )
+                updated = self.db.get_post(post_id)
+                assert updated is not None
+                return updated, new_v, media, issues, warn
+            finally:
+                self.db.finish_operation(post_id, op_id)
+
+    # ---- Nano Banana & Google Flow prompt preparation (v0.1 bridge for Google AI Pro) ----
+
+    async def prepare_external_visual_brief(
+        self, actor_tg_id: int, post_id: int, target: str
+    ) -> tuple[str, bool]:
+        """Generate ready-to-paste Nano Banana image prompt or Google Flow video scenario."""
+        self._require_owner(actor_tg_id)
+        current = self.db.get_active_version(post_id)
+        if not current:
+            raise ValueError(f"Post {post_id} has no active version")
+        if target == "nano_banana":
+            sys_p = (
+                "Подготовь готовое ТЗ-промпт для генерации изображения в Google Nano Banana "
+                "(формат 4:3 или 16:9, фотореализм, строительная достоверность, освещение, "
+                "композиция, без текста на картинке). Дай промпт на английском и 2 строки пояснения на русском."
+            )
+        elif target == "google_flow":
+            sys_p = (
+                "Подготовь короткий готовый сценарий ролика (8–10 секунд) для Google Flow: "
+                "кадр 1, движение камеры, свет, строительные детали, без лишнего текста в кадре, "
+                "плюс готовый промпт на английском для вставки в Flow."
+            )
+        else:
+            raise ValueError(f"Unsupported external visual target: {target}")
+        brief, _cost, warn = await self._run_paid_text(
+            kind="text",
+            post_id=post_id,
+            system_prompt=sys_p,
+            user_prompt=f"Текст публикации:\n{current.text}",
+            use_search=False,
+        )
+        return brief, warn
+
+    # ---- Approval & Rejection (strictly owner-only, works even at budget cap!) ----
+
+    def approve_post(
+        self,
+        actor_tg_id: int,
+        post_id: int,
+        version_id: int,
+        *,
+        scheduled_at: str | None = None,
+        target_channel: str | None = None,
+    ) -> tuple[PostRecord, PostVersionRecord]:
+        self._require_owner(actor_tg_id)
+        version = self.db.get_version(version_id)
+        if not version or version.post_id != post_id:
+            raise ValueError("VERSION_NOT_FOUND")
+        media = self.db.get_media_ordered(version.media_ids)
+        delivery = classify_delivery_mode(version.text, [m.media_type for m in media])
+        if delivery == DeliveryMode.TOO_LONG:
+            raise ContentTooLongError(
+                f"Текст поста содержит {len(version.text)} символов (лимит Telegram {TELEGRAM_MESSAGE_LIMIT}). "
+                "Перед утверждением разделите текст или сократите его."
+            )
+        channel = target_channel or self.config.channel_id
+        return self.db.approve_version(
+            post_id=post_id,
+            version_id=version_id,
+            owner_tg_id=actor_tg_id,
+            scheduled_at=scheduled_at,
+            target_channel=channel,
+        )
+
+    def reject_post(
+        self, actor_tg_id: int, post_id: int, reason: str | None = None
+    ) -> PostRecord:
+        self._require_owner(actor_tg_id)
+        if reason and reason.strip():
+            self.memory.record_author_instruction(f"Отклонено: {reason.strip()}", post_id=post_id)
+        return self.db.update_post_status(
+            post_id, str(PostStatus.REJECTED), delivery_error=reason, clear_schedule=True
+        )

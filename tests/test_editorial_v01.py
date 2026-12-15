@@ -1,0 +1,580 @@
+"""Comprehensive mocked test suite covering all 12 Round 3 acceptance scenarios for v0.1."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from editorial.budget import BudgetExceededError, BudgetGuard
+from editorial.config import EditorialConfig
+from editorial.db import EditorialDB, SCHEMA_VERSION
+from editorial.memory import EditorialMemory
+from editorial.models import (
+    DeliveryMode,
+    EditorialMode,
+    MediaRecord,
+    MemoryScope,
+    PostStatus,
+    UsageStatus,
+    classify_delivery_mode,
+)
+from editorial.providers import ImageResult, SpeechResult, TextResult, VisionResult
+from editorial.publisher import ChannelPublisher
+from editorial.workflow import (
+    ContentTooLongError,
+    EditorialService,
+    PermissionDeniedError,
+)
+
+
+class FakeProviders:
+    """Deterministic mock implementing all 5 provider protocols with zero network calls."""
+
+    def __init__(self) -> None:
+        self.text_calls: list[tuple[str, str]] = []
+        self.search_calls: list[tuple[str, str]] = []
+        self.image_calls: list[tuple[str, bool]] = []
+        self.vision_calls: int = 0
+        self.speech_calls: int = 0
+        self.next_text: str = (
+            "Два месяца назад я закончил заметку мыслью о связке опыта стройки, Revit и ИИ.\n\n"
+            "За это время проверил эту связку на реальных рабочих задачах.\n\n"
+            "🔩 #25летСтройки #Revit #ИИ"
+        )
+        self.next_verdict_proposal: str = (
+            "ТЕМА: Связка опыта стройки, Revit и ИИ\n"
+            "ВОПРОС: Где ИИ в проектировании КР реально экономит время, а где его нельзя пускать без контроля?"
+        )
+        self.next_speech: str = "Сделай текст чуть короче и проще, убери лишние термины."
+        self.vision_sequence: list[VisionResult] = [
+            VisionResult(
+                approved=False,
+                issues=["Рабочий без каски", "Арматура висит в воздухе"],
+                improved_prompt="Photorealistic Russian construction site, workers wearing hardhats, grounded rebar cage",
+                model="gpt-6.1-terra",
+                input_tokens=500,
+                output_tokens=120,
+                cost_usd=0.02,
+            ),
+            VisionResult(
+                approved=True,
+                issues=[],
+                improved_prompt=None,
+                model="gpt-6.1-terra",
+                input_tokens=500,
+                output_tokens=80,
+                cost_usd=0.02,
+            ),
+        ]
+
+    async def generate(self, system_prompt: str, user_prompt: str) -> TextResult:
+        self.text_calls.append((system_prompt, user_prompt))
+        return TextResult(
+            text=self.next_text,
+            model="gpt-6.1-terra",
+            input_tokens=800,
+            output_tokens=350,
+            cost_usd=0.03,
+        )
+
+    async def research(self, system_prompt: str, query_prompt: str) -> TextResult:
+        self.search_calls.append((system_prompt, query_prompt))
+        if "ТЕМА:" in system_prompt and "ВОПРОС:" in system_prompt:
+            txt = self.next_verdict_proposal
+        else:
+            txt = self.next_text
+        return TextResult(
+            text=txt,
+            model="gpt-6.1-terra",
+            input_tokens=900,
+            output_tokens=400,
+            cost_usd=0.04,
+        )
+
+    async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
+        self.image_calls.append((prompt, high_quality))
+        model = "gpt-image-2.6-sunburst" if high_quality else "gpt-image-2.6-flare"
+        return ImageResult(
+            image_bytes=b"\xff\xd8\xff\xe0FAKE_JPEG_DATA_" + str(len(self.image_calls)).encode(),
+            model=model,
+            revised_prompt=prompt,
+            cost_usd=0.20 if high_quality else 0.06,
+        )
+
+    async def inspect_image(
+        self, image_bytes: bytes, post_text: str, image_prompt: str
+    ) -> VisionResult:
+        idx = min(self.vision_calls, len(self.vision_sequence) - 1)
+        self.vision_calls += 1
+        return self.vision_sequence[idx]
+
+    async def transcribe(self, audio_bytes: bytes, filename: str = "voice.ogg") -> SpeechResult:
+        self.speech_calls += 1
+        return SpeechResult(text=self.next_speech, model="gpt-transcribe", cost_usd=0.01)
+
+
+class FakeTelegramSender:
+    """In-memory mock for Telegram channel sending with fault injection."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, str | None]] = []
+        self._next_msg_id = 100
+        self.fail_on_text: Exception | None = None
+        self.fail_on_photo: Exception | None = None
+
+    def _alloc_id(self) -> int:
+        self._next_msg_id += 1
+        return self._next_msg_id
+
+    async def send_text(self, chat_id: str, text: str) -> int:
+        if self.fail_on_text is not None:
+            raise self.fail_on_text
+        mid = self._alloc_id()
+        self.sent.append(("text", chat_id, text))
+        return mid
+
+    async def send_photo(
+        self, chat_id: str, media: MediaRecord, caption: str | None = None
+    ) -> int:
+        if self.fail_on_photo is not None:
+            raise self.fail_on_photo
+        mid = self._alloc_id()
+        self.sent.append(("photo", chat_id, caption))
+        return mid
+
+    async def send_video(
+        self, chat_id: str, media: MediaRecord, caption: str | None = None
+    ) -> int:
+        mid = self._alloc_id()
+        self.sent.append(("video", chat_id, caption))
+        return mid
+
+    async def send_media_group(
+        self, chat_id: str, media_items: list[MediaRecord], caption: str | None = None
+    ) -> list[int]:
+        if self.fail_on_photo is not None:
+            raise self.fail_on_photo
+        ids = [self._alloc_id() for _ in media_items]
+        self.sent.append(("media_group", chat_id, caption))
+        return ids
+
+
+class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.owner_id = 777001
+        self.stranger_id = 999888
+        self.config = EditorialConfig(
+            bot_token="TEST:TOKEN",
+            owner_tg_id=self.owner_id,
+            channel_id="@stroyka_25let",
+            test_channel_id="-100999000111",
+            openai_api_key="sk-test-dummy",
+            data_dir=self.root / "data",
+            monthly_budget_usd=15.0,
+            budget_warn_usd=12.0,
+            post_budget_limit_usd=1.5,
+            max_auto_image_attempts=2,
+            late_publish_window_minutes=15,
+        )
+        self.config.ensure_dirs()
+        self.db = EditorialDB(self.config.db_path)
+        self.memory = EditorialMemory(self.db, self.config.profile_path)
+        self.budget = BudgetGuard(self.db, self.config)
+        self.providers = FakeProviders()
+        self.sender = FakeTelegramSender()
+        self.service = EditorialService(
+            config=self.config,
+            db=self.db,
+            memory=self.memory,
+            budget=self.budget,
+            text_provider=self.providers,
+            image_provider=self.providers,
+            vision_provider=self.providers,
+            speech_provider=self.providers,
+            search_provider=self.providers,
+        )
+        self.publisher = ChannelPublisher(self.config, self.db, self.sender)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # ---- Database invariants, backup & archive import ----
+
+    def test_db_schema_7_tables_delete_mode_and_backup(self) -> None:
+        self.assertEqual(self.db.get_schema_version(), SCHEMA_VERSION)
+        self.assertEqual(self.db.get_journal_mode(), "DELETE")
+        self.assertEqual(
+            self.db.list_tables(),
+            [
+                "api_usage",
+                "media",
+                "memory_items",
+                "post_versions",
+                "posts",
+                "published_archive",
+                "settings",
+            ],
+        )
+        backup_file = self.db.backup_to(self.config.backups_dir / "editorial_bak.db")
+        self.assertTrue(backup_file.is_file())
+        restored = EditorialDB(backup_file)
+        self.assertEqual(restored.get_schema_version(), SCHEMA_VERSION)
+
+        # Archive import skips service messages and imports real posts idempotently
+        snap = self.root / "posts_snapshot.json"
+        snap.write_text(
+            json.dumps(
+                [
+                    {"id": 1, "date": "2026-08-25", "views": "", "text": "Channel created"},
+                    {
+                        "id": 25,
+                        "date": "2026-10-09T19:25:03+00:00",
+                        "views": "7",
+                        "text": "Последние полтора года я много работаю в Revit. " + ("текст " * 25) + "#Revit",
+                    },
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.memory.import_archive_snapshot(snap), 1)
+        self.assertEqual(self.memory.import_archive_snapshot(snap), 1)
+        self.assertEqual(len(self.db.list_archive()), 1)
+
+    # ---- Scenario 1: Generation in all 3 modes ----
+
+    async def test_01_generate_first_post_all_three_modes(self) -> None:
+        # Mode A: Autonomous
+        post_a, ver_a, _w = await self.service.create_autonomous_post(
+            self.owner_id, topic_hint="Связка опыта стройки, Revit и ИИ"
+        )
+        self.assertEqual(post_a.mode, EditorialMode.AUTONOMOUS)
+        self.assertEqual(post_a.status, PostStatus.AWAITING_APPROVAL)
+        self.assertEqual(ver_a.version_no, 1)
+        self.assertIn("ЗАПРЕЩЕНО придумывать личный опыт", self.providers.search_calls[0][0])
+
+        # Mode B: Verdict (with comment + neutral fallback without comment)
+        post_b, q, _w = await self.service.propose_verdict_topic(self.owner_id)
+        self.assertEqual(post_b.status, PostStatus.IDEA)
+        self.assertTrue(len(q) > 10)
+        post_b2, ver_b2, _w = await self.service.complete_verdict_post(
+            self.owner_id, post_b.id, author_comment="ИИ снимает рутину, но арматуру проверяю сам."
+        )
+        self.assertEqual(post_b2.status, PostStatus.AWAITING_APPROVAL)
+        self.assertEqual(ver_b2.version_no, 1)
+
+        post_b_fb, _q2, _w = await self.service.propose_verdict_topic(self.owner_id)
+        post_b_fb2, _v, _w = await self.service.complete_verdict_post(
+            self.owner_id, post_b_fb.id, author_comment=None
+        )
+        self.assertEqual(post_b_fb2.status, PostStatus.AWAITING_APPROVAL)
+
+        # Mode C: Author initiative
+        post_c, ver_c, _w = await self.service.create_initiative_post(
+            self.owner_id, raw_input="Сегодня проверили смету отопления дома по модели Revit."
+        )
+        self.assertEqual(post_c.mode, EditorialMode.INITIATIVE)
+        self.assertEqual(ver_c.version_no, 1)
+
+    # ---- Scenario 2: Image generation with 2-attempt vision review & external prompts ----
+
+    async def test_02_image_generation_vision_retry_and_external_prompts(self) -> None:
+        post, ver1, _w = await self.service.create_autonomous_post(self.owner_id, "Зимний монолит")
+        upd, ver2, media, issues, _w = await self.service.generate_illustration(
+            self.owner_id, post.id, high_quality=False
+        )
+        # First vision failed -> retried once with improved_prompt -> second approved (total 2 attempts)
+        self.assertEqual(len(self.providers.image_calls), 2)
+        self.assertEqual(self.providers.vision_calls, 2)
+        self.assertEqual(media.model_used, "gpt-image-2.6-flare")
+        self.assertEqual(media.vision_verdict, "OK")
+        self.assertEqual(issues, [])
+        self.assertEqual(ver2.version_no, ver1.version_no + 1)
+        self.assertEqual(ver2.media_ids, [media.id])
+        self.assertTrue(Path(media.file_path).is_file())
+
+        # Nano Banana & Google Flow prompts
+        nb_prompt, _w = await self.service.prepare_external_visual_brief(
+            self.owner_id, upd.id, "nano_banana"
+        )
+        flow_prompt, _w = await self.service.prepare_external_visual_brief(
+            self.owner_id, upd.id, "google_flow"
+        )
+        self.assertTrue(len(nb_prompt) > 10)
+        self.assertTrue(len(flow_prompt) > 10)
+
+    # ---- Scenario 3: Long text (>1024) with photo & >4096 rejection ----
+
+    async def test_03_long_text_with_photo_and_4096_guard(self) -> None:
+        self.providers.next_text = "Абзац из реального опыта. " * 65  # ~1690 chars (>1024, <=4096)
+        post, _v1, _w = await self.service.create_autonomous_post(self.owner_id, "Длинный пост")
+        self.providers.vision_sequence = [
+            VisionResult(approved=True, issues=[], improved_prompt=None, model="gpt-6.1-terra", cost_usd=0.01)
+        ]
+        upd, ver2, _m, _iss, _w = await self.service.generate_illustration(self.owner_id, post.id)
+        self.assertGreater(len(ver2.text), 1024)
+
+        self.service.approve_post(
+            self.owner_id, upd.id, ver2.id, scheduled_at=None, target_channel=self.config.test_channel_id
+        )
+        outcome = await self.publisher.publish_approved_post(upd.id, expected_version_id=ver2.id)
+        self.assertTrue(outcome.published)
+        self.assertEqual(outcome.delivery_mode, DeliveryMode.MEDIA_THEN_TEXT)
+        self.assertEqual([s[0] for s in self.sender.sent], ["photo", "text"])
+        self.assertIsNone(self.sender.sent[0][2])  # photo sent without truncated caption
+        self.assertEqual(self.sender.sent[1][2], ver2.text)  # full text sent separately
+        self.assertEqual(len(outcome.post.published_media_ids), 1)
+        self.assertIsNotNone(outcome.post.published_text_message_id)
+
+        # >4096 characters must block approval
+        self.providers.next_text = "Д" * 4105
+        p_long, v_long, _w = await self.service.create_autonomous_post(self.owner_id, "Сверхдлинный")
+        with self.assertRaises(ContentTooLongError):
+            self.service.approve_post(self.owner_id, p_long.id, v_long.id)
+
+    # ---- Scenario 4 & 5: Voice revision, memory scope & approval invalidation ----
+
+    async def test_04_05_voice_revision_memory_scope_and_approval_invalidation(self) -> None:
+        post, v1, _w = await self.service.create_autonomous_post(self.owner_id, "Отопление дома")
+        slot = self.service.next_publish_slot()
+        approved_p, approved_v1 = self.service.approve_post(
+            self.owner_id, post.id, v1.id, scheduled_at=slot
+        )
+        self.assertEqual(approved_p.status, PostStatus.SCHEDULED)
+        self.assertIsNotNone(approved_v1.approved_at)
+
+        # Voice edit -> post-only feedback (does NOT become global preference)
+        self.providers.next_speech = "Исправь этот пост: сократи вступление на один абзац."
+        transcript = await self.service.transcribe_voice(self.owner_id, b"FAKE_OGG", post_id=post.id)
+        self.providers.next_text = "Обновлённый текст без длинного вступления.\n\n#МойДом"
+        upd, v2, scope, _w = await self.service.revise_post_text(self.owner_id, post.id, transcript)
+        self.assertEqual(scope, MemoryScope.POST_ONLY)
+        self.assertEqual(v2.version_no, 2)
+        self.assertIsNone(v2.approved_at)
+        self.assertEqual(upd.status, PostStatus.AWAITING_APPROVAL)
+        self.assertIsNone(upd.scheduled_at)
+
+        # Stale button from v1 must fail!
+        with self.assertRaises(ValueError) as cm:
+            self.service.approve_post(self.owner_id, post.id, v1.id, scheduled_at=slot)
+        self.assertIn("STALE_VERSION", str(cm.exception))
+
+        # Permanent rule instruction -> saved as GLOBAL preference
+        upd2, v3, scope2, _w = await self.service.revise_post_text(
+            self.owner_id, post.id, "Запомни на будущее: всегда начинай с конкретной ситуации."
+        )
+        self.assertEqual(scope2, MemoryScope.GLOBAL)
+        self.assertEqual(v3.version_no, 3)
+        global_prefs = self.db.get_memory_items(scope="global", category="preference")
+        self.assertEqual(len(global_prefs), 1)
+        self.assertIn("всегда начинай", global_prefs[0]["content"])
+
+    # ---- Scenario 6: Repeated button clicks never duplicate publication ----
+
+    async def test_06_duplicate_click_protection(self) -> None:
+        post, v1, _w = await self.service.create_autonomous_post(self.owner_id, "Антидубль")
+        self.service.approve_post(
+            self.owner_id, post.id, v1.id, target_channel=self.config.test_channel_id
+        )
+        out1 = await self.publisher.publish_approved_post(post.id, expected_version_id=v1.id)
+        out2 = await self.publisher.publish_approved_post(post.id, expected_version_id=v1.id)
+        self.assertTrue(out1.published)
+        self.assertFalse(out2.published)
+        self.assertTrue(out2.duplicate_skipped)
+        self.assertEqual(len(self.sender.sent), 1)
+
+    # ---- Scenario 7: Unauthorized user blocked on every author action ----
+
+    async def test_07_non_owner_cannot_approve_or_generate(self) -> None:
+        post, v1, _w = await self.service.create_autonomous_post(self.owner_id, "Права доступа")
+        with self.assertRaises(PermissionDeniedError):
+            self.service.approve_post(self.stranger_id, post.id, v1.id)
+        with self.assertRaises(PermissionDeniedError):
+            await self.service.create_autonomous_post(self.stranger_id, "Взлом")
+        with self.assertRaises(PermissionDeniedError):
+            self.service.reject_post(self.stranger_id, post.id)
+        # Unapproved post cannot be published directly
+        with self.assertRaises(PermissionError):
+            await self.publisher.publish_approved_post(post.id, expected_version_id=v1.id)
+
+    # ---- Scenario 8: Restart recovery & 15-min late publish policy ----
+
+    async def test_08_restart_recovery_and_overdue_policy(self) -> None:
+        # Simulate crash during PUBLISHING, active op, and reserved paid usage
+        p_crash = self.db.create_post("Краш при отправке", "autonomous", status=PostStatus.PUBLISHING)
+        self.db.start_operation(p_crash.id, "op-crashed", "generate_image")
+        self.db.reserve_usage("usage-crashed", p_crash.id, "image", "openai", "gpt-image-2.6-flare", 0.08)
+
+        # Simulate persistent queue surviving restart (one on-time <=15m, one overdue >15m)
+        p_ontime, v_on, _w = await self.service.create_autonomous_post(self.owner_id, "Вовремя")
+        p_late, v_late, _w = await self.service.create_autonomous_post(self.owner_id, "Просрочен")
+        tz = self.config.tz
+        now = datetime(2026, 12, 18, 19, 10, tzinfo=tz)
+        self.service.approve_post(
+            self.owner_id,
+            p_ontime.id,
+            v_on.id,
+            scheduled_at=(now - timedelta(minutes=10)).isoformat(),
+            target_channel=self.config.test_channel_id,
+        )
+        self.service.approve_post(
+            self.owner_id,
+            p_late.id,
+            v_late.id,
+            scheduled_at=(now - timedelta(hours=3)).isoformat(),
+            target_channel=self.config.test_channel_id,
+        )
+
+        # Re-open DB as fresh process after restart
+        db2 = EditorialDB(self.config.db_path)
+        rec = db2.recover_interrupted_state()
+        self.assertIn(p_crash.id, rec["publishing_to_unknown"])
+        self.assertIn(p_crash.id, rec["aborted_ops_posts"])
+        self.assertEqual(len(rec["aborted_usage_ids"]), 1)
+
+        reloaded_crash = db2.get_post(p_crash.id)
+        assert reloaded_crash is not None
+        self.assertEqual(reloaded_crash.status, PostStatus.DELIVERY_UNKNOWN)
+        self.assertIsNone(reloaded_crash.active_op_id)
+
+        pub2 = ChannelPublisher(self.config, db2, self.sender)
+        sched_report = await pub2.process_due_schedules(now=now)
+        self.assertEqual(sched_report["published"], [p_ontime.id])
+        self.assertEqual(sched_report["overdue_held"], [p_late.id])
+        self.assertEqual(db2.get_post(p_late.id).status, PostStatus.AWAITING_APPROVAL)  # type: ignore[union-attr]
+
+    # ---- Scenario 9 & 10: Failure after photo sent & failure on text -> DELIVERY_UNKNOWN ----
+
+    async def test_09_10_partial_send_failure_and_text_failure_block_auto_retry(self) -> None:
+        # Scenario 9: Long post (>1024), photo succeeds, text fails -> media ID persisted, DELIVERY_UNKNOWN
+        self.providers.next_text = "Большой инженерный разбор. " * 60
+        p1, _v1, _w = await self.service.create_autonomous_post(self.owner_id, "Частичный сбой")
+        self.providers.vision_sequence = [
+            VisionResult(approved=True, issues=[], improved_prompt=None, model="gpt-6.1-terra", cost_usd=0.01)
+        ]
+        p1, v2, _m, _iss, _w = await self.service.generate_illustration(self.owner_id, p1.id)
+        self.service.approve_post(self.owner_id, p1.id, v2.id, target_channel=self.config.test_channel_id)
+
+        self.sender.fail_on_text = TimeoutError("Telegram timeout on sendMessage")
+        out = await self.publisher.publish_approved_post(p1.id, expected_version_id=v2.id)
+        self.assertFalse(out.published)
+        self.assertEqual(out.post.status, PostStatus.DELIVERY_UNKNOWN)
+        self.assertEqual(len(out.post.published_media_ids), 1)
+        self.assertIsNone(out.post.published_text_message_id)
+        self.assertIn("MEDIA_SENT", out.error or "")
+
+        # Automatic retry is strictly blocked in DELIVERY_UNKNOWN
+        self.sender.fail_on_text = None
+        retry_out = await self.publisher.publish_approved_post(p1.id, expected_version_id=v2.id)
+        self.assertFalse(retry_out.published)
+        self.assertTrue(retry_out.duplicate_skipped)
+        self.assertEqual(len(self.sender.sent), 1)  # photo was NOT re-sent
+
+        # Scenario 10: Text-only post fails on sendMessage -> DELIVERY_UNKNOWN
+        self.providers.next_text = "Короткий текстовый пост для проверки сбоя."
+        p2, v_p2, _w = await self.service.create_autonomous_post(self.owner_id, "Сбой текста")
+        self.service.approve_post(self.owner_id, p2.id, v_p2.id, target_channel=self.config.test_channel_id)
+        self.sender.fail_on_text = ConnectionError("Reset by peer")
+        out2 = await self.publisher.publish_approved_post(p2.id, expected_version_id=v_p2.id)
+        self.assertEqual(out2.post.status, PostStatus.DELIVERY_UNKNOWN)
+
+    # ---- Scenario 11: Budget cap blocks paid API but keeps approved publish & user media working ----
+
+    async def test_11_budget_limit_blocks_paid_but_preserves_publish_and_user_media(self) -> None:
+        # Prepare and approve one post BEFORE hitting monthly cap
+        p_ready, v_ready, _w = await self.service.create_autonomous_post(self.owner_id, "Готовый пост")
+        self.service.approve_post(
+            self.owner_id, p_ready.id, v_ready.id, target_channel=self.config.test_channel_id
+        )
+
+        # Spend up to $14.98 -> warning triggered, next paid generation ($0.06+) blocked
+        self.db.reserve_usage("prev-spend", None, "text", "openai", "gpt-6.1-terra", 14.98)
+        self.db.settle_usage("prev-spend", actual_usd=14.98)
+
+        with self.assertRaises(BudgetExceededError):
+            await self.service.create_autonomous_post(self.owner_id, "Сверх бюджета")
+
+        # Already approved post STILL publishes cleanly!
+        out = await self.publisher.publish_approved_post(p_ready.id, expected_version_id=v_ready.id)
+        self.assertTrue(out.published)
+
+        # Uploading own media & exporting archive/memory STILL work at budget cap!
+        p_user = self.db.create_post("Свои фото", "initiative", status=PostStatus.DRAFT)
+        self.db.create_version(p_user.id, "Пост со своим фото", [], "initiative")
+        fake_photo = self.config.media_dir / "own.jpg"
+        fake_photo.write_bytes(b"\xff\xd8\xffOWN")
+        upd_u, v_u, _m = self.service.attach_user_media(
+            self.owner_id, p_user.id, str(fake_photo), "photo", telegram_file_id="TG_FILE_1"
+        )
+        self.assertEqual(upd_u.status, PostStatus.AWAITING_APPROVAL)
+        self.assertEqual(len(v_u.media_ids), 1)
+        exported = self.db.export_memory_and_archive()
+        self.assertEqual(exported["schema_version"], SCHEMA_VERSION)
+
+    # ---- Scenario 12: End-to-end test channel publish + reactions tracking ----
+
+    async def test_12_test_channel_publish_and_reaction_counts(self) -> None:
+        self.providers.next_text = "Короткий пост под одно фото (<= 1024 символов).\n\n🔩 #25летСтройки #Revit"
+        post, _v1, _w = await self.service.create_autonomous_post(self.owner_id, "Тест-канал")
+        self.providers.vision_sequence = [
+            VisionResult(approved=True, issues=[], improved_prompt=None, model="gpt-6.1-terra", cost_usd=0.01)
+        ]
+        upd, v2, _m, _iss, _w = await self.service.generate_illustration(self.owner_id, post.id)
+        self.assertEqual(classify_delivery_mode(v2.text, ["photo"]), DeliveryMode.SINGLE_PHOTO_CAPTION)
+
+        self.service.approve_post(
+            self.owner_id, upd.id, v2.id, target_channel=self.config.test_channel_id
+        )
+        out = await self.publisher.publish_approved_post(upd.id, expected_version_id=v2.id)
+        self.assertTrue(out.published)
+        self.assertEqual(self.sender.sent[0][1], self.config.test_channel_id)
+        self.assertEqual(out.delivery_mode, DeliveryMode.SINGLE_PHOTO_CAPTION)
+
+        msg_id = out.post.published_text_message_id
+        assert msg_id is not None
+        self.publisher.record_reaction_count_update(msg_id, {"👍": 5, "🔥": 2})
+        reloaded = self.db.get_post(upd.id)
+        assert reloaded is not None
+        self.assertEqual(reloaded.reactions_json, {"👍": 5, "🔥": 2})
+
+    def test_13_baseline_profile_separation_and_bot_keyboards(self) -> None:
+        from editorial.bot import main_menu_keyboard, post_card_keyboard
+
+        self.config.profile_path.write_text(
+            json.dumps(
+                {
+                    "channel_name": "25 лет стройки",
+                    "baseline_rules": ["Использовать «мы» про свой дом"],
+                    "unfinished_threads": ["Связка Revit и ИИ"],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.memory.reload_baseline_profile()
+        self.memory.record_author_instruction("Запомни на будущее: избегай канцеляризмов.")
+        ctx = self.memory.build_prompt_context()
+        self.assertIn("Базовый редакционный профиль", ctx)
+        self.assertIn("Накопленные редакционные предпочтения автора", ctx)
+        self.assertIn("Использовать «мы» про свой дом", ctx)
+        self.assertIn("избегай канцеляризмов", ctx)
+
+        menu = main_menu_keyboard()
+        self.assertEqual(len(menu.inline_keyboard), 3)
+        post = self.db.create_post("Тест кнопок", "autonomous", status=PostStatus.AWAITING_APPROVAL)
+        ver = self.db.create_version(post.id, "Текст", [], "autonomous")
+        kb = post_card_keyboard(post, ver, has_test_channel=True)
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertIn(f"ed:approve:{post.id}:{ver.id}", callbacks)
+        self.assertIn(f"ed:pubtest:{post.id}:{ver.id}", callbacks)
+        self.assertIn(f"ed:ext:{post.id}:{ver.id}:nano_banana", callbacks)
+        self.assertIn(f"ed:ext:{post.id}:{ver.id}:google_flow", callbacks)
+
+
+if __name__ == "__main__":
+    unittest.main()
