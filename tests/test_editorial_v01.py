@@ -334,7 +334,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(ver2.text), 1024)
 
         self.service.approve_post(
-            self.owner_id, upd.id, ver2.id, scheduled_at=None, target_channel=self.config.test_channel_id
+            self.owner_id, upd.id, ver2.id, scheduled_at=None, target_channel=self.config.channel_id
         )
         outcome = await self.publisher.publish_approved_post(upd.id, expected_version_id=ver2.id)
         self.assertTrue(outcome.published)
@@ -393,7 +393,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
     async def test_06_duplicate_click_protection(self) -> None:
         post, v1, _w = await self.service.create_autonomous_post(self.owner_id, "Антидубль")
         self.service.approve_post(
-            self.owner_id, post.id, v1.id, target_channel=self.config.test_channel_id
+            self.owner_id, post.id, v1.id, target_channel=self.config.channel_id
         )
         out1 = await self.publisher.publish_approved_post(post.id, expected_version_id=v1.id)
         out2 = await self.publisher.publish_approved_post(post.id, expected_version_id=v1.id)
@@ -435,14 +435,14 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
             p_ontime.id,
             v_on.id,
             scheduled_at=(now - timedelta(minutes=10)).isoformat(),
-            target_channel=self.config.test_channel_id,
+            target_channel=self.config.channel_id,
         )
         self.service.approve_post(
             self.owner_id,
             p_late.id,
             v_late.id,
             scheduled_at=(now - timedelta(hours=3)).isoformat(),
-            target_channel=self.config.test_channel_id,
+            target_channel=self.config.channel_id,
         )
 
         # Re-open DB as fresh process after restart
@@ -474,7 +474,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
             VisionResult(approved=True, issues=[], improved_prompt=None, model="gpt-6.1-terra", cost_usd=0.01)
         ]
         p1, v2, _m, _iss, _w = await self.service.generate_illustration(self.owner_id, p1.id)
-        self.service.approve_post(self.owner_id, p1.id, v2.id, target_channel=self.config.test_channel_id)
+        self.service.approve_post(self.owner_id, p1.id, v2.id, target_channel=self.config.channel_id)
 
         self.sender.fail_on_text = TimeoutError("Telegram timeout on sendMessage")
         out = await self.publisher.publish_approved_post(p1.id, expected_version_id=v2.id)
@@ -494,7 +494,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         # Scenario 10: Text-only post fails on sendMessage -> DELIVERY_UNKNOWN
         self.providers.next_text = "Короткий текстовый пост для проверки сбоя."
         p2, v_p2, _w = await self.service.create_autonomous_post(self.owner_id, "Сбой текста")
-        self.service.approve_post(self.owner_id, p2.id, v_p2.id, target_channel=self.config.test_channel_id)
+        self.service.approve_post(self.owner_id, p2.id, v_p2.id, target_channel=self.config.channel_id)
         self.sender.fail_on_text = ConnectionError("Reset by peer")
         out2 = await self.publisher.publish_approved_post(p2.id, expected_version_id=v_p2.id)
         self.assertEqual(out2.post.status, PostStatus.DELIVERY_UNKNOWN)
@@ -505,7 +505,7 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         # Prepare and approve one post BEFORE hitting monthly cap
         p_ready, v_ready, _w = await self.service.create_autonomous_post(self.owner_id, "Готовый пост")
         self.service.approve_post(
-            self.owner_id, p_ready.id, v_ready.id, target_channel=self.config.test_channel_id
+            self.owner_id, p_ready.id, v_ready.id, target_channel=self.config.channel_id
         )
 
         # Spend up to $14.98 -> warning triggered, next paid generation ($0.06+) blocked
@@ -543,12 +543,20 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         upd, v2, _m, _iss, _w = await self.service.generate_illustration(self.owner_id, post.id)
         self.assertEqual(classify_delivery_mode(v2.text, ["photo"]), DeliveryMode.SINGLE_PHOTO_CAPTION)
 
+        # Isolated test channel delivery (R01, R19)
+        test_out = await self.publisher.publish_to_test_channel(upd.id, expected_version_id=v2.id)
+        self.assertTrue(test_out.published)
+        self.assertEqual(self.sender.sent[0][1], self.config.test_channel_id)
+        self.assertEqual(test_out.delivery_mode, DeliveryMode.SINGLE_PHOTO_CAPTION)
+        self.assertEqual(self.db.get_post(upd.id).status, PostStatus.AWAITING_APPROVAL)  # type: ignore[union-attr]
+
+        # Approved main channel delivery + reaction counts
         self.service.approve_post(
-            self.owner_id, upd.id, v2.id, target_channel=self.config.test_channel_id
+            self.owner_id, upd.id, v2.id, target_channel=self.config.channel_id
         )
         out = await self.publisher.publish_approved_post(upd.id, expected_version_id=v2.id)
         self.assertTrue(out.published)
-        self.assertEqual(self.sender.sent[0][1], self.config.test_channel_id)
+        self.assertEqual(self.sender.sent[-1][1], self.config.channel_id)
         self.assertEqual(out.delivery_mode, DeliveryMode.SINGLE_PHOTO_CAPTION)
 
         msg_id = out.post.published_text_message_id

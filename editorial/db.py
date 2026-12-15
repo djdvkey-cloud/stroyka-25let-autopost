@@ -800,9 +800,10 @@ class EditorialDB:
         text_message_id: int | None = None,
         tags: list[str] | None = None,
         expected_attempt_id: str | None = None,
+        require_attempt_match: bool = False,
         clear_partial_media: bool = False,
     ) -> PostRecord:
-        """Manual reconciliation out of DELIVERY_UNKNOWN; syncs archive on delivered=True (R15, R16)."""
+        """Manual reconciliation out of DELIVERY_UNKNOWN; syncs archive on delivered=True (R15, R16, R21)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -810,10 +811,14 @@ class EditorialDB:
                 raise ValueError(f"Post {post_id} not found")
             if prow["status"] != PostStatus.DELIVERY_UNKNOWN:
                 raise ValueError(f"NOT_DELIVERY_UNKNOWN:{prow['status']}")
-            if (
+            actual_attempt = str(prow["delivery_attempt_id"] or "")
+            if require_attempt_match and actual_attempt:
+                if not expected_attempt_id or expected_attempt_id != actual_attempt:
+                    raise ValueError("STALE_DELIVERY_ATTEMPT")
+            elif (
                 expected_attempt_id is not None
-                and prow["delivery_attempt_id"]
-                and expected_attempt_id != str(prow["delivery_attempt_id"])
+                and actual_attempt
+                and expected_attempt_id != actual_attempt
             ):
                 raise ValueError("STALE_DELIVERY_ATTEMPT")
 

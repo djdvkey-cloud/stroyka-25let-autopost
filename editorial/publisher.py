@@ -203,13 +203,7 @@ class ChannelPublisher:
                 f"Переопределение утверждённого канала запрещено "
                 f"(утверждён {approved_channel}, запрошен {override_channel})."
             )
-        if (
-            approved_channel.strip().lower() != self.config.channel_id.strip().lower()
-            and (
-                not self.config.test_channel_id
-                or approved_channel.strip().lower() != self.config.test_channel_id.strip().lower()
-            )
-        ):
+        if approved_channel.strip().lower() != self.config.channel_id.strip().lower():
             self.db.update_post_status(
                 post_id,
                 str(PostStatus.AWAITING_APPROVAL),

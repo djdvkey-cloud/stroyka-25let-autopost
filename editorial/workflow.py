@@ -802,9 +802,10 @@ class EditorialService:
         delivered: bool,
         note: str | None = None,
         expected_attempt_id: str | None = None,
+        require_attempt_match: bool = False,
         clear_partial_media: bool = False,
     ) -> PostRecord:
-        """Explicit owner-only reconciliation after manual check of Telegram channel (R02, R15, R16)."""
+        """Explicit owner-only reconciliation after manual check of Telegram channel (R02, R15, R16, R21)."""
         self._require_owner(actor_tg_id)
         ver = self.db.get_active_version(post_id)
         tags = extract_tags(ver.text) if ver else []
@@ -814,5 +815,6 @@ class EditorialService:
             note=note,
             tags=tags,
             expected_attempt_id=expected_attempt_id,
+            require_attempt_match=require_attempt_match,
             clear_partial_media=clear_partial_media,
         )

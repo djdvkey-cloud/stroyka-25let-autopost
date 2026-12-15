@@ -387,16 +387,22 @@ def build_editorial_router(
 
         if action == "reconcile" and len(parts) >= 4:
             post_id = int(parts[2])
-            # Support both ed:reconcile:<pid>:<attempt>:<yes|no> and legacy 4-part format
-            if len(parts) >= 5:
-                attempt_id: str | None = parts[3] if parts[3] != "none" else None
-                delivered = parts[4] == "yes"
-            else:
-                attempt_id = None
-                delivered = parts[3] == "yes"
+            # R21: Require explicit delivery_attempt_id (reject legacy 4-part ed:reconcile:<pid>:yes|no)
+            if len(parts) < 5 or parts[3] in ("", "none"):
+                await query.answer(
+                    "Устаревшая кнопка ручной сверки. Откройте актуальную карточку из очереди.",
+                    show_alert=True,
+                )
+                return
+            attempt_id = parts[3]
+            delivered = parts[4] == "yes"
             try:
                 upd = service.resolve_delivery_unknown(
-                    uid, post_id, delivered=delivered, expected_attempt_id=attempt_id
+                    uid,
+                    post_id,
+                    delivered=delivered,
+                    expected_attempt_id=attempt_id,
+                    require_attempt_match=True,
                 )
                 await query.answer("Статус обновлён.")
                 await bot.send_message(
@@ -852,8 +858,14 @@ def build_editorial_router(
                 if pre_op_id is not None and target_post_id is not None:
                     db.finish_operation(target_post_id, pre_op_id)
 
-        await message.answer("⏳ Принял, работаю…")
-        spawn(_handle_text_or_voice())
+        # R20: Guarantee SQLite lock release if ack message.answer() fails before background task starts!
+        try:
+            await message.answer("⏳ Принял, работаю…")
+            spawn(_handle_text_or_voice())
+        except Exception:
+            if pre_op_id is not None and target_post_id is not None:
+                db.finish_operation(target_post_id, pre_op_id)
+            raise
 
     @router.message_reaction_count()
     async def on_reaction_count(event: types.MessageReactionCountUpdated) -> None:
