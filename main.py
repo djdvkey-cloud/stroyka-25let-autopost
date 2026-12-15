@@ -40,7 +40,9 @@ async def run() -> None:
 
     memory = EditorialMemory(db, config.profile_path)
     if config.archive_seed_path and config.archive_seed_path.is_file():
-        imported = memory.import_archive_snapshot(config.archive_seed_path)
+        imported = memory.import_archive_snapshot(
+            config.archive_seed_path, channel_id=config.channel_id
+        )
         logger.info("Archive seed checked (%s): %d posts synced", config.archive_seed_path, imported)
 
     budget = BudgetGuard(db, config)
@@ -74,21 +76,30 @@ async def run() -> None:
         )
     )
 
+    # R10: Explicit startup warnings to owner (interrupted ops or missing profile)
+    startup_warnings: list[str] = []
     if any(recovery.values()):
+        startup_warnings.append(
+            f"⚠️ Восстановление после перезапуска: {recovery}\n"
+            "Незавершённые платные операции и публикации автоматически НЕ повторялись."
+        )
+    if not memory.profile_loaded_from_file:
+        startup_warnings.append(
+            f"⚠️ Файл редакционного профиля {config.profile_path} не найден — "
+            "используются базовые правила по умолчанию."
+        )
+    if startup_warnings:
         try:
-            await bot.send_message(
-                config.owner_tg_id,
-                f"⚠️ Восстановление после перезапуска: {recovery}\n"
-                "Незавершённые платные операции и публикации автоматически НЕ повторялись.",
-            )
+            await bot.send_message(config.owner_tg_id, "\n\n".join(startup_warnings))
         except Exception:
-            logger.exception("Failed to send recovery alert to owner")
+            logger.exception("Failed to send startup warning to owner")
 
     sched_task = asyncio.create_task(scheduler_loop(config, publisher, bot))
     try:
         logger.info(
-            "Starting editorial bot v0.1 (channel=%s, tz=%s, db=%s, journal=%s)",
+            "Starting editorial bot v0.1 (channel=%s, allow_main=%s, tz=%s, db=%s, journal=%s)",
             config.channel_id,
+            config.allow_main_channel_publish,
             config.timezone_name,
             config.db_path,
             db.get_journal_mode(),
