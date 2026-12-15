@@ -1,11 +1,11 @@
-"""Telegram Bot interface (aiogram 3) for 'Редакция | 25 лет стройки' v0.1 (R01–R10 hardened)."""
+"""Telegram Bot interface (aiogram 3) for 'Редакция | 25 лет стройки' v0.1 (R01–R18 hardened)."""
 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import logging
-from pathlib import Path
 from typing import Any
 import uuid
 
@@ -45,6 +45,22 @@ from .workflow import (
 )
 
 logger = logging.getLogger("editorial.bot")
+
+
+async def verify_distinct_channels_via_telegram(bot: Bot, config: EditorialConfig) -> tuple[int, int | None]:
+    """R12: Compare actual numeric chat.id via Telegram getChat (username vs numeric ID)."""
+    main_chat = await bot.get_chat(config.channel_id)
+    main_num_id = int(main_chat.id)
+    test_num_id: int | None = None
+    if config.test_channel_id:
+        test_chat = await bot.get_chat(config.test_channel_id)
+        test_num_id = int(test_chat.id)
+        if test_num_id == main_num_id:
+            raise RuntimeError(
+                f"CHANNEL_ID ({config.channel_id}) и TEST_CHANNEL_ID ({config.test_channel_id}) "
+                f"указывают на один и тот же Telegram-канал (id={main_num_id})!"
+            )
+    return main_num_id, test_num_id
 
 
 class AiogramTelegramSender(TelegramSender):
@@ -113,32 +129,36 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
 
 
 def post_card_keyboard(
-    post: PostRecord, version: PostVersionRecord, has_test_channel: bool
+    post: PostRecord,
+    version: PostVersionRecord,
+    has_test_channel: bool,
+    *,
+    allow_main_publish: bool = True,
 ) -> InlineKeyboardMarkup:
     pid = post.id
     vid = version.id
 
-    # Special reconciliation-only keyboard for DELIVERY_UNKNOWN (R02, R10)
+    # Special reconciliation-only keyboard bound to exact delivery_attempt_id (R02, Rec #2)
     if post.status == PostStatus.DELIVERY_UNKNOWN:
+        attempt = post.delivery_attempt_id or "none"
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
                         text="✅ Подтвердить: вышло в канал",
-                        callback_data=f"ed:reconcile:{pid}:yes",
+                        callback_data=f"ed:reconcile:{pid}:{attempt}:yes",
                     )
                 ],
                 [
                     InlineKeyboardButton(
                         text="↩️ Не вышло: вернуть на утверждение",
-                        callback_data=f"ed:reconcile:{pid}:no",
+                        callback_data=f"ed:reconcile:{pid}:{attempt}:no",
                     )
                 ],
                 [InlineKeyboardButton(text="📋 К очереди", callback_data="ed:queue")],
             ]
         )
 
-    # Published / publishing posts are locked against edits & re-sends (R02)
     if post.status in (PostStatus.PUBLISHED, PostStatus.PUBLISHING):
         return InlineKeyboardMarkup(
             inline_keyboard=[
@@ -146,20 +166,23 @@ def post_card_keyboard(
             ]
         )
 
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(text="✅ В расписание", callback_data=f"ed:approve:{pid}:{vid}"),
-            InlineKeyboardButton(text="🚀 Сейчас в канал", callback_data=f"ed:pubnow:{pid}:{vid}"),
-        ],
-    ]
-    if post.status == PostStatus.SCHEDULED:
+    rows: list[list[InlineKeyboardButton]] = []
+    # R13: Hide production approval/schedule/publish buttons while main channel publish is disabled!
+    if allow_main_publish:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="📅 Перенести на следующий слот", callback_data=f"ed:resched:{pid}:{vid}"
-                )
+                InlineKeyboardButton(text="✅ В расписание", callback_data=f"ed:approve:{pid}:{vid}"),
+                InlineKeyboardButton(text="🚀 Сейчас в канал", callback_data=f"ed:pubnow:{pid}:{vid}"),
             ]
         )
+        if post.status == PostStatus.SCHEDULED:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📅 Перенести на следующий слот", callback_data=f"ed:resched:{pid}:{vid}"
+                    )
+                ]
+            )
     if has_test_channel:
         rows.append(
             [
@@ -206,7 +229,8 @@ def build_editorial_router(
     bot: Bot,
 ) -> Router:
     router = Router()
-    pending_input: dict[int, tuple[str, int | None]] = {}
+    # R14: Store (action, post_id, expected_base_version_id) per owner chat.
+    pending_input: dict[int, tuple[str, int | None, int | None]] = {}
     background_tasks: set[asyncio.Task[Any]] = set()
 
     def is_owner_private(user_id: int | None, chat: Any) -> bool:
@@ -225,7 +249,6 @@ def build_editorial_router(
         task.add_done_callback(background_tasks.discard)
 
     async def send_post_preview(post: PostRecord, version: PostVersionRecord) -> None:
-        """Render 1-to-1 preview strictly to owner's private chat (R06)."""
         owner_chat = config.owner_tg_id
         media_items = db.get_media_ordered(version.media_ids)
         mode = classify_delivery_mode(version.text, [m.media_type for m in media_items])
@@ -273,7 +296,10 @@ def build_editorial_router(
             owner_chat,
             header,
             reply_markup=post_card_keyboard(
-                post, version, has_test_channel=bool(config.test_channel_id)
+                post,
+                version,
+                has_test_channel=bool(config.test_channel_id),
+                allow_main_publish=config.allow_main_channel_publish,
             ),
         )
 
@@ -284,7 +310,11 @@ def build_editorial_router(
             return
         summary = budget.get_summary()
         main_flag = "включена" if config.allow_main_channel_publish else "отключена (только тест)"
-        prof_note = "" if memory.profile_loaded_from_file else "\n⚠️ editorial_profile.json не найден (базовые правила)."
+        prof_note = (
+            ""
+            if memory.profile_loaded_from_file
+            else "\n⚠️ editorial_profile.json не найден (базовые правила)."
+        )
         await message.answer(
             "🏗 Редакция «25 лет стройки» (v0.1)\n"
             f"Канал: {config.channel_id} (публикация: {main_flag})\n"
@@ -297,7 +327,6 @@ def build_editorial_router(
     async def on_callback(query: types.CallbackQuery) -> None:
         uid = query.from_user.id if query.from_user else None
         chat = query.message.chat if query.message else None
-        # R06: Strictly reject any callback outside owner's private chat!
         if not is_owner_private(uid, chat):
             await query.answer("Управление доступно только в личном чате владельца.", show_alert=True)
             return
@@ -358,9 +387,17 @@ def build_editorial_router(
 
         if action == "reconcile" and len(parts) >= 4:
             post_id = int(parts[2])
-            delivered = parts[3] == "yes"
+            # Support both ed:reconcile:<pid>:<attempt>:<yes|no> and legacy 4-part format
+            if len(parts) >= 5:
+                attempt_id: str | None = parts[3] if parts[3] != "none" else None
+                delivered = parts[4] == "yes"
+            else:
+                attempt_id = None
+                delivered = parts[3] == "yes"
             try:
-                upd = service.resolve_delivery_unknown(uid, post_id, delivered=delivered)
+                upd = service.resolve_delivery_unknown(
+                    uid, post_id, delivered=delivered, expected_attempt_id=attempt_id
+                )
                 await query.answer("Статус обновлён.")
                 await bot.send_message(
                     owner_chat,
@@ -391,7 +428,6 @@ def build_editorial_router(
             await query.answer("Готовлю экспорт…")
             payload = db.export_memory_and_archive()
             raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            # R06: Export ALWAYS directed strictly to confirmed owner_tg_id
             await bot.send_document(
                 owner_chat,
                 BufferedInputFile(raw, filename="editorial_memory_archive_export.json"),
@@ -424,7 +460,7 @@ def build_editorial_router(
             async def _job() -> None:
                 try:
                     post, question, _warn = await service.propose_verdict_topic(uid)
-                    pending_input[uid] = ("verdict_reply", post.id)
+                    pending_input[uid] = ("verdict_reply", post.id, None)
                     kb = InlineKeyboardMarkup(
                         inline_keyboard=[
                             [
@@ -450,14 +486,13 @@ def build_editorial_router(
 
         if action == "new_init":
             await query.answer()
-            pending_input[uid] = ("initiative", None)
+            pending_input[uid] = ("initiative", None, None)
             await bot.send_message(
                 owner_chat,
                 "✍️ Отправьте голосовое, текст, фото (можно без подписи) или видео — соберу черновик.",
             )
             return
 
-        # Actions bound to post_id & version_id
         if len(parts) < 4:
             await query.answer("Некорректная кнопка.", show_alert=True)
             return
@@ -484,7 +519,6 @@ def build_editorial_router(
             )
             return
 
-        # R02: Block normal buttons on protected terminal/unknown states
         if PostStatus(post.status) in PROTECTED_STATUSES:
             await query.answer(
                 f"Пост в защищённом статусе {post.status}. Обычные действия заблокированы.",
@@ -492,9 +526,16 @@ def build_editorial_router(
             )
             return
 
+        # R13: Block production queue/publish actions while ALLOW_MAIN_CHANNEL_PUBLISH=false!
+        if action in ("approve", "resched", "pubnow") and not config.allow_main_channel_publish:
+            await query.answer(
+                "Боевая публикация отключена (ALLOW_MAIN_CHANNEL_PUBLISH=false). Используйте тест-канал.",
+                show_alert=True,
+            )
+            return
+
         if action == "approve":
             try:
-                # R07: Idempotent schedule — keep existing slot if already scheduled on same version
                 if post.status == PostStatus.SCHEDULED and post.scheduled_at:
                     slot = post.scheduled_at
                 else:
@@ -519,7 +560,15 @@ def build_editorial_router(
 
         if action == "resched":
             try:
-                new_slot = service.next_publish_slot()
+                # R17: Compute next slot strictly AFTER max(now, current scheduled_at) — never backwards!
+                now_local = datetime.now(config.tz)
+                anchor = now_local
+                if post.scheduled_at:
+                    cur_dt = datetime.fromisoformat(post.scheduled_at)
+                    cur_dt = cur_dt.replace(tzinfo=config.tz) if cur_dt.tzinfo is None else cur_dt.astimezone(config.tz)
+                    if cur_dt > anchor:
+                        anchor = cur_dt
+                new_slot = service.next_publish_slot(after=anchor)
                 updated, ver = service.approve_post(
                     uid,
                     post_id,
@@ -537,7 +586,6 @@ def build_editorial_router(
                 await query.answer(str(exc)[:180], show_alert=True)
             return
 
-        # R01: Isolated test delivery — NEVER mutates approval, schedule, status or archive!
         if action == "pubtest":
             if not config.test_channel_id:
                 await query.answer("Тестовый канал не настроен.", show_alert=True)
@@ -600,17 +648,18 @@ def build_editorial_router(
 
         if action == "revise":
             await query.answer()
-            pending_input[uid] = ("revise", post_id)
+            # R14: Remember exact base version_id in pending_input
+            pending_input[uid] = ("revise", post_id, version_id)
             await bot.send_message(
                 owner_chat,
-                f"🎤 Отправьте голосовую или текстовую правку для поста #{post_id}.\n"
+                f"🎤 Отправьте голосовую или текстовую правку для поста #{post_id} (v_id={version_id}).\n"
                 "Подсказка: если нужно закрепить правило навсегда — начните со слов «Запомни на будущее: …».",
             )
             return
 
         if action == "media":
             await query.answer()
-            pending_input[uid] = ("attach_media", post_id)
+            pending_input[uid] = ("attach_media", post_id, version_id)
             await bot.send_message(
                 owner_chat,
                 f"📎 Отправьте фото или видео для поста #{post_id} (предыдущее утверждение будет сброшено).",
@@ -674,35 +723,69 @@ def build_editorial_router(
     @router.message(F.voice | F.text | F.photo | F.video)
     async def on_owner_input(message: types.Message) -> None:
         uid = message.from_user.id if message.from_user else None
-        # R06: Ignore any messages outside owner's private chat
         if not is_owner_private(uid, message.chat):
             return
         assert uid is not None
         owner_chat = config.owner_tg_id
-        state = pending_input.pop(uid, ("initiative", None))
-        mode_action, target_post_id = state
+        mode_action, target_post_id, base_version_id = pending_input.pop(
+            uid, ("initiative", None, None)
+        )
+
+        # R14: Synchronously suspend active approval & acquire SQLite lock BEFORE ANY await
+        # (before bot.download() and before transcribe_voice()!) so scheduler cannot publish!
+        pre_op_id: str | None = None
+        if mode_action in ("revise", "attach_media") and target_post_id is not None:
+            current_post = db.get_post(target_post_id)
+            if not current_post:
+                await message.answer(f"Пост #{target_post_id} не найден.")
+                return
+            if base_version_id is not None and current_post.active_version_id != base_version_id:
+                await message.answer(
+                    "⚠️ Версия поста изменилась до получения вашей правки. Откройте свежую карточку."
+                )
+                return
+            candidate_op = f"inp-{uuid.uuid4().hex[:12]}"
+            try:
+                locked = db.start_operation(
+                    target_post_id, candidate_op, f"input_{mode_action}", suspend_approval=True
+                )
+            except Exception as exc:
+                await message.answer(f"❌ Нельзя изменить пост #{target_post_id}: {exc}")
+                return
+            if not locked:
+                await message.answer("⏳ По этому посту уже выполняется другая операция.")
+                return
+            pre_op_id = candidate_op
 
         if mode_action == "attach_media" and target_post_id is not None:
-            if not (message.photo or message.video):
-                await message.answer("Ожидалось фото или видео. Нажмите кнопку ещё раз.")
-                return
-            config.ensure_dirs()
-            if message.photo:
-                tg_id = message.photo[-1].file_id
-                mtype, ext = "photo", ".jpg"
-            else:
-                assert message.video is not None
-                tg_id = message.video.file_id
-                mtype, ext = "video", ".mp4"
-            fpath = config.media_dir / f"user_{target_post_id}_{uuid.uuid4().hex[:8]}{ext}"
-            await bot.download(tg_id, destination=str(fpath))
             try:
+                if not (message.photo or message.video):
+                    await message.answer("Ожидалось фото или видео. Нажмите кнопку ещё раз.")
+                    return
+                config.ensure_dirs()
+                if message.photo:
+                    tg_id = message.photo[-1].file_id
+                    mtype, ext = "photo", ".jpg"
+                else:
+                    assert message.video is not None
+                    tg_id = message.video.file_id
+                    mtype, ext = "video", ".mp4"
+                fpath = config.media_dir / f"user_{target_post_id}_{uuid.uuid4().hex[:8]}{ext}"
+                await bot.download(tg_id, destination=str(fpath))
                 upd, ver, _m = service.attach_user_media(
-                    uid, target_post_id, str(fpath), mtype, telegram_file_id=tg_id
+                    uid,
+                    target_post_id,
+                    str(fpath),
+                    mtype,
+                    telegram_file_id=tg_id,
+                    expected_base_version_id=base_version_id,
                 )
                 await send_post_preview(upd, ver)
             except Exception as exc:
                 await bot.send_message(owner_chat, f"❌ Не удалось прикрепить медиа: {exc}")
+            finally:
+                if pre_op_id is not None:
+                    db.finish_operation(target_post_id, pre_op_id)
             return
 
         async def _handle_text_or_voice() -> None:
@@ -717,7 +800,6 @@ def build_editorial_router(
                             uid, buf_path.read_bytes(), post_id=target_post_id
                         )
                     finally:
-                        # R10: Clean up temporary voice file immediately after transcription
                         try:
                             if buf_path.exists():
                                 buf_path.unlink()
@@ -741,7 +823,11 @@ def build_editorial_router(
 
                 if mode_action == "revise" and target_post_id is not None:
                     upd, ver, scope, _warn = await service.revise_post_text(
-                        uid, target_post_id, user_text
+                        uid,
+                        target_post_id,
+                        user_text,
+                        expected_base_version_id=base_version_id,
+                        existing_op_id=pre_op_id,
                     )
                     note = (
                         "📌 Сохранено как постоянное правило."
@@ -762,6 +848,9 @@ def build_editorial_router(
                     await send_post_preview(upd, ver)
             except Exception as exc:
                 await bot.send_message(owner_chat, f"❌ Ошибка обработки: {exc}")
+            finally:
+                if pre_op_id is not None and target_post_id is not None:
+                    db.finish_operation(target_post_id, pre_op_id)
 
         await message.answer("⏳ Принял, работаю…")
         spawn(_handle_text_or_voice())
@@ -785,7 +874,6 @@ async def scheduler_loop(
     while True:
         try:
             report = await publisher.process_due_schedules()
-            # R10: Execute periodic SQLite backup with rotation
             backup_path = publisher.maybe_run_periodic_backup()
             if backup_path is not None:
                 logger.info("Periodic SQLite backup created: %s", backup_path)
@@ -806,6 +894,11 @@ async def scheduler_loop(
                         config.owner_tg_id,
                         f"⚠️ Пост #{pid} в статусе DELIVERY_UNKNOWN. Автоповтор запрещён — проверьте канал "
                         "и откройте карточку из очереди для ручной сверки.",
+                    )
+                for pid, err in report.get("errors", []):
+                    await bot.send_message(
+                        config.owner_tg_id,
+                        f"⚠️ Ошибка плановой отправки поста #{pid}: {err}",
                     )
         except Exception:
             logger.exception("Scheduler loop tick failed")

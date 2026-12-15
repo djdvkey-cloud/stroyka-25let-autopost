@@ -201,7 +201,10 @@ class PostRecord:
     scheduled_at: str | None
     target_channel: str | None
     published_media_ids: list[int] = field(default_factory=list)
+    published_media_version_id: int | None = None
+    published_media_sha256: str | None = None
     published_text_message_id: int | None = None
+    delivery_attempt_id: str | None = None
     delivery_error: str | None = None
     active_op_id: str | None = None
     active_op_kind: str | None = None

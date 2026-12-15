@@ -7,7 +7,12 @@ import logging
 
 from aiogram import Bot, Dispatcher
 
-from editorial.bot import AiogramTelegramSender, build_editorial_router, scheduler_loop
+from editorial.bot import (
+    AiogramTelegramSender,
+    build_editorial_router,
+    scheduler_loop,
+    verify_distinct_channels_via_telegram,
+)
 from editorial.budget import BudgetGuard
 from editorial.config import EditorialConfig
 from editorial.db import EditorialDB
@@ -60,6 +65,8 @@ async def run() -> None:
     )
 
     bot = Bot(token=config.bot_token)
+    if config.test_channel_id:
+        await verify_distinct_channels_via_telegram(bot, config)
     publisher = ChannelPublisher(config, db, AiogramTelegramSender(bot))
 
     dp = Dispatcher()

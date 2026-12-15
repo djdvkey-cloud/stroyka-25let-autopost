@@ -1,4 +1,4 @@
-"""SQLite persistence layer (7 tables, DELETE journal mode, strict FSM & media integrity checks)."""
+"""SQLite persistence layer (7 tables, DELETE mode, safe v1->v3 migration, versioned partial delivery)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterator
+import uuid
 
 from .models import (
     MediaRecord,
@@ -21,9 +22,32 @@ from .models import (
     validate_fsm_transition,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-SCHEMA_SQL = """
+API_USAGE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS api_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE,
+    post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'reserved', 'settled', 'failed', 'unknown_pending_reconcile', 'aborted_on_restart'
+    )),
+    estimated_usd REAL NOT NULL DEFAULT 0.0,
+    actual_usd REAL,
+    is_estimated INTEGER NOT NULL DEFAULT 1,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    error_text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+SCHEMA_SQL = (
+    """
 CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic TEXT NOT NULL,
@@ -33,7 +57,10 @@ CREATE TABLE IF NOT EXISTS posts (
     scheduled_at TEXT,
     target_channel TEXT,
     published_media_ids_json TEXT NOT NULL DEFAULT '[]',
+    published_media_version_id INTEGER,
+    published_media_sha256 TEXT,
     published_text_message_id INTEGER,
+    delivery_attempt_id TEXT,
     delivery_error TEXT,
     active_op_id TEXT,
     active_op_kind TEXT,
@@ -97,27 +124,9 @@ CREATE TABLE IF NOT EXISTS published_archive (
     source TEXT NOT NULL DEFAULT 'import' CHECK(source IN ('import', 'bot')),
     created_at TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS api_usage (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    operation_id TEXT NOT NULL UNIQUE,
-    post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
-    kind TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN (
-        'reserved', 'settled', 'failed', 'unknown_pending_reconcile', 'aborted_on_restart'
-    )),
-    estimated_usd REAL NOT NULL DEFAULT 0.0,
-    actual_usd REAL,
-    is_estimated INTEGER NOT NULL DEFAULT 1,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    error_text TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
+"""
+    + API_USAGE_TABLE_SQL
+    + """
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -129,6 +138,7 @@ CREATE INDEX IF NOT EXISTS idx_versions_post ON post_versions(post_id, version_n
 CREATE INDEX IF NOT EXISTS idx_memory_active ON memory_items(active, scope, category);
 CREATE INDEX IF NOT EXISTS idx_usage_created ON api_usage(created_at, status);
 """
+)
 
 
 def file_sha256(path: Path) -> str | None:
@@ -139,6 +149,13 @@ def file_sha256(path: Path) -> str | None:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def compute_media_list_sha256(fingerprints: list[dict[str, Any]]) -> str:
+    raw = json.dumps(fingerprints, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
 
 
 class EditorialDB:
@@ -179,9 +196,18 @@ class EditorialDB:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self.transaction() as conn:
-            conn.executescript(SCHEMA_SQL)
-            # Lightweight forward-migration for v1 -> v2 columns if upgrading an existing DB.
+        """Create/migrate schema atomically; recreate api_usage if CHECK constraint is legacy (R18)."""
+        conn = self._open_conn()
+        try:
+            # Disable FK enforcement strictly during potential table rebuild, re-enable & verify after.
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            conn.execute("BEGIN IMMEDIATE;")
+
+            # Ensure all 7 base tables exist (safe on both fresh DB and partial legacy v1 DB).
+            for stmt in [s.strip() for s in SCHEMA_SQL.split(";") if s.strip()]:
+                conn.execute(stmt + ";")
+
+            # Migrate published_archive columns (v1 -> v2+)
             arch_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(published_archive);").fetchall()
@@ -190,14 +216,80 @@ class EditorialDB:
                 conn.execute(
                     "ALTER TABLE published_archive ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';"
                 )
-            usage_cols = {
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(api_usage);").fetchall()
+
+            # Migrate posts columns (v2 -> v3: versioned partial delivery + delivery_attempt_id)
+            post_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(posts);").fetchall()
             }
-            if "is_estimated" not in usage_cols:
+            if "published_media_version_id" not in post_cols:
+                conn.execute("ALTER TABLE posts ADD COLUMN published_media_version_id INTEGER;")
+            if "published_media_sha256" not in post_cols:
+                conn.execute("ALTER TABLE posts ADD COLUMN published_media_sha256 TEXT;")
+            if "delivery_attempt_id" not in post_cols:
+                conn.execute("ALTER TABLE posts ADD COLUMN delivery_attempt_id TEXT;")
+
+            # R18: Inspect actual CREATE TABLE SQL of api_usage; rebuild if legacy CHECK lacks
+            # 'unknown_pending_reconcile' or column 'is_estimated' is missing.
+            tbl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='api_usage'"
+            ).fetchone()
+            tbl_sql = str(tbl_row["sql"] or "") if tbl_row else ""
+            usage_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(api_usage);").fetchall()
+            }
+            if "unknown_pending_reconcile" not in tbl_sql or "is_estimated" not in usage_cols:
                 conn.execute(
-                    "ALTER TABLE api_usage ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 1;"
+                    """
+                    CREATE TABLE api_usage_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        operation_id TEXT NOT NULL UNIQUE,
+                        post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
+                        kind TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN (
+                            'reserved', 'settled', 'failed', 'unknown_pending_reconcile', 'aborted_on_restart'
+                        )),
+                        estimated_usd REAL NOT NULL DEFAULT 0.0,
+                        actual_usd REAL,
+                        is_estimated INTEGER NOT NULL DEFAULT 1,
+                        input_tokens INTEGER,
+                        output_tokens INTEGER,
+                        error_text TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
                 )
+                is_est_expr = "COALESCE(is_estimated, 1)" if "is_estimated" in usage_cols else "1"
+                conn.execute(
+                    f"""
+                    INSERT INTO api_usage_migrated(
+                        id, operation_id, post_id, kind, provider, model, status,
+                        estimated_usd, actual_usd, is_estimated, input_tokens, output_tokens,
+                        error_text, created_at, updated_at
+                    )
+                    SELECT
+                        id, operation_id, post_id, kind, provider, model, status,
+                        estimated_usd, actual_usd, {is_est_expr}, input_tokens, output_tokens,
+                        error_text, created_at, updated_at
+                    FROM api_usage;
+                    """
+                )
+                conn.execute("DROP TABLE api_usage;")
+                conn.execute("ALTER TABLE api_usage_migrated RENAME TO api_usage;")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_usage_created ON api_usage(created_at, status);"
+                )
+
+            # Verify integrity & foreign keys BEFORE bumping PRAGMA user_version (R18)
+            integrity = conn.execute("PRAGMA integrity_check;").fetchall()
+            if not integrity or str(integrity[0][0]).lower() != "ok":
+                raise RuntimeError(f"SQLite integrity_check failed during migration: {integrity}")
+            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"SQLite foreign_key_check failed during migration: {fk_issues}")
+
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             now = utc_now_iso()
             conn.execute(
@@ -208,6 +300,16 @@ class EditorialDB:
                 """,
                 (str(SCHEMA_VERSION), now),
             )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            try:
+                conn.execute("PRAGMA foreign_keys=ON;")
+            except sqlite3.Error:
+                pass
+            conn.close()
 
     def get_schema_version(self) -> int:
         with self.connect() as conn:
@@ -269,11 +371,18 @@ class EditorialDB:
             scheduled_at=row["scheduled_at"],
             target_channel=row["target_channel"],
             published_media_ids=json.loads(row["published_media_ids_json"] or "[]"),
+            published_media_version_id=(
+                int(row["published_media_version_id"])
+                if row["published_media_version_id"] is not None
+                else None
+            ),
+            published_media_sha256=row["published_media_sha256"],
             published_text_message_id=(
                 int(row["published_text_message_id"])
                 if row["published_text_message_id"] is not None
                 else None
             ),
+            delivery_attempt_id=row["delivery_attempt_id"],
             delivery_error=row["delivery_error"],
             active_op_id=row["active_op_id"],
             active_op_kind=row["active_op_kind"],
@@ -449,7 +558,6 @@ class EditorialDB:
                         raise ValueError(f"MEDIA_FILE_MODIFIED:id={mid}")
                     effective_sha = live_sha
                 elif r["telegram_file_id"] and not recorded_sha:
-                    # Telegram-hosted remote file without local copy
                     effective_sha = recorded_sha
                 else:
                     raise ValueError(f"MEDIA_FILE_MISSING:id={mid}")
@@ -467,8 +575,8 @@ class EditorialDB:
             )
         return fingerprints
 
-    def verify_version_integrity(self, post_id: int, version_id: int) -> None:
-        """Re-read actual bytes of local media files on disk and verify against approved SHA-256 (R04)."""
+    def verify_version_integrity(self, post_id: int, version_id: int) -> str:
+        """Re-read actual disk bytes of local media, check content_sha256, return media_list_sha256."""
         with self.connect() as conn:
             vrow = conn.execute(
                 "SELECT * FROM post_versions WHERE id = ? AND post_id = ?",
@@ -483,6 +591,7 @@ class EditorialDB:
             recomputed = compute_content_sha256(str(vrow["text"]), live_fps)
             if recomputed != str(vrow["content_sha256"]):
                 raise ValueError("CONTENT_HASH_MISMATCH")
+            return compute_media_list_sha256(live_fps)
 
     def create_version(
         self,
@@ -576,7 +685,7 @@ class EditorialDB:
         *,
         allow_reschedule: bool = False,
     ) -> tuple[PostRecord, PostVersionRecord]:
-        """Bind approval strictly to active version_id, live media SHA-256, owner & schedule (R02, R04, R07)."""
+        """Bind approval strictly to active version_id, live media SHA-256, owner & schedule."""
         now = utc_now_iso()
         with self.transaction() as conn:
             prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -598,7 +707,6 @@ class EditorialDB:
             if not vrow:
                 raise ValueError("VERSION_NOT_FOUND")
 
-            # Verify live bytes on disk match version checksum before approval (R04)
             media_ids = json.loads(vrow["media_ids_json"] or "[]")
             recomputed = compute_content_sha256(
                 str(vrow["text"]),
@@ -607,7 +715,6 @@ class EditorialDB:
             if recomputed != str(vrow["content_sha256"]):
                 raise ValueError("CONTENT_HASH_MISMATCH")
 
-            # Idempotent scheduling (R07): repeating approve on already-scheduled same version keeps slot!
             effective_schedule = scheduled_at
             if (
                 not allow_reschedule
@@ -656,7 +763,6 @@ class EditorialDB:
         delivery_error: str | None = None,
         clear_schedule: bool = False,
     ) -> PostRecord:
-        """Transition post status with centralized FSM guard inside SQLite transaction (R02)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             prow = conn.execute("SELECT status FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -692,8 +798,11 @@ class EditorialDB:
         note: str | None = None,
         media_message_ids: list[int] | None = None,
         text_message_id: int | None = None,
+        tags: list[str] | None = None,
+        expected_attempt_id: str | None = None,
+        clear_partial_media: bool = False,
     ) -> PostRecord:
-        """Explicit manual reconciliation path out of DELIVERY_UNKNOWN after owner verifies channel (R02)."""
+        """Manual reconciliation out of DELIVERY_UNKNOWN; syncs archive on delivered=True (R15, R16)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             prow = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -701,6 +810,12 @@ class EditorialDB:
                 raise ValueError(f"Post {post_id} not found")
             if prow["status"] != PostStatus.DELIVERY_UNKNOWN:
                 raise ValueError(f"NOT_DELIVERY_UNKNOWN:{prow['status']}")
+            if (
+                expected_attempt_id is not None
+                and prow["delivery_attempt_id"]
+                and expected_attempt_id != str(prow["delivery_attempt_id"])
+            ):
+                raise ValueError("STALE_DELIVERY_ATTEMPT")
 
             if delivered:
                 m_ids = (
@@ -732,8 +847,35 @@ class EditorialDB:
                         post_id,
                     ),
                 )
+                # R16: Synchronize published_archive inside the SAME transaction (no duplicates).
+                vrow = (
+                    conn.execute(
+                        "SELECT text FROM post_versions WHERE id = ?", (prow["active_version_id"],)
+                    ).fetchone()
+                    if prow["active_version_id"] is not None
+                    else None
+                )
+                if vrow is not None:
+                    archive_post_id = t_id or (m_ids[0] if m_ids else -post_id)
+                    channel_id = str(prow["target_channel"] or "")
+                    conn.execute(
+                        """
+                        INSERT INTO published_archive(
+                            channel_id, channel_post_id, published_at, text, tags_json, source, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'bot', ?)
+                        ON CONFLICT(channel_post_id) DO NOTHING
+                        """,
+                        (
+                            channel_id,
+                            int(archive_post_id),
+                            now,
+                            str(vrow["text"]),
+                            json.dumps(tags or [], ensure_ascii=False),
+                            now,
+                        ),
+                    )
             else:
-                # Clear approval on active version so author must re-approve explicitly before any resend.
                 if prow["active_version_id"] is not None:
                     conn.execute(
                         """
@@ -744,35 +886,61 @@ class EditorialDB:
                         """,
                         (prow["active_version_id"],),
                     )
-                conn.execute(
-                    """
-                    UPDATE posts
-                    SET status = ?,
-                        scheduled_at = NULL,
-                        delivery_error = ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        str(PostStatus.AWAITING_APPROVAL),
-                        note or "Владелец подтвердил, что пост не вышел; требуется новое утверждение.",
-                        now,
-                        post_id,
-                    ),
-                )
+                if clear_partial_media:
+                    conn.execute(
+                        """
+                        UPDATE posts
+                        SET status = ?,
+                            scheduled_at = NULL,
+                            published_media_ids_json = '[]',
+                            published_media_version_id = NULL,
+                            published_media_sha256 = NULL,
+                            delivery_error = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            str(PostStatus.AWAITING_APPROVAL),
+                            note or "Частичная доставка сброшена вручную; требуется новое утверждение.",
+                            now,
+                            post_id,
+                        ),
+                    )
+                else:
+                    # R15: Keep partial media record bound to its version & sha256!
+                    conn.execute(
+                        """
+                        UPDATE posts
+                        SET status = ?,
+                            scheduled_at = NULL,
+                            delivery_error = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            str(PostStatus.AWAITING_APPROVAL),
+                            note or "Владелец подтвердил, что пост не вышел; требуется новое утверждение.",
+                            now,
+                            post_id,
+                        ),
+                    )
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self._row_to_post(row)
 
     def try_claim_publishing(
         self, post_id: int, version_id: int, expected_target_channel: str
-    ) -> bool:
-        """Atomically claim APPROVED/SCHEDULED -> PUBLISHING only if no edit op is active (R03, R05)."""
+    ) -> str | None:
+        """Atomically claim APPROVED/SCHEDULED -> PUBLISHING; returns unique delivery_attempt_id."""
         now = utc_now_iso()
+        attempt_id = uuid.uuid4().hex[:8]
         with self.transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE posts
-                SET status = ?, delivery_error = NULL, updated_at = ?
+                SET status = ?,
+                    delivery_attempt_id = ?,
+                    delivery_error = NULL,
+                    updated_at = ?
                 WHERE id = ?
                   AND active_version_id = ?
                   AND active_op_id IS NULL
@@ -790,6 +958,7 @@ class EditorialDB:
                 """,
                 (
                     str(PostStatus.PUBLISHING),
+                    attempt_id,
                     now,
                     post_id,
                     version_id,
@@ -801,18 +970,29 @@ class EditorialDB:
                     expected_target_channel,
                 ),
             )
-            return cur.rowcount == 1
+            return attempt_id if cur.rowcount == 1 else None
 
-    def record_media_sent(self, post_id: int, message_ids: list[int]) -> None:
+    def record_media_sent(
+        self,
+        post_id: int,
+        message_ids: list[int],
+        *,
+        version_id: int,
+        media_sha256: str,
+    ) -> None:
+        """Persist partial media delivery bound strictly to version_id and media_sha256 (R15)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             conn.execute(
                 """
                 UPDATE posts
-                SET published_media_ids_json = ?, updated_at = ?
+                SET published_media_ids_json = ?,
+                    published_media_version_id = ?,
+                    published_media_sha256 = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(message_ids), now, post_id),
+                (json.dumps(message_ids), version_id, media_sha256, now, post_id),
             )
 
     def mark_published(
@@ -869,7 +1049,7 @@ class EditorialDB:
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self._row_to_post(row)
 
-    # ---- Persistent Background Operation Locks (R05) ----
+    # ---- Persistent Background Operation Locks (R05, R14) ----
 
     def start_operation(
         self, post_id: int, op_id: str, op_kind: str, *, suspend_approval: bool = False
@@ -950,11 +1130,15 @@ class EditorialDB:
                 conn.execute(
                     """
                     UPDATE posts
-                    SET status = ?, delivery_error = ?, updated_at = ?
+                    SET status = ?,
+                        delivery_attempt_id = COALESCE(delivery_attempt_id, ?),
+                        delivery_error = ?,
+                        updated_at = ?
                     WHERE id = ?
                     """,
                     (
                         str(PostStatus.DELIVERY_UNKNOWN),
+                        uuid.uuid4().hex[:8],
                         "Process restarted during Telegram publish; manual verification required.",
                         now,
                         pid,
@@ -1224,7 +1408,6 @@ class EditorialDB:
             )
 
     def fail_usage(self, operation_id: str, error_text: str, actual_usd: float = 0.0) -> None:
-        """Use ONLY for confirmed non-billed errors (e.g. HTTP 400/401/403/422)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             conn.execute(
@@ -1237,7 +1420,6 @@ class EditorialDB:
             )
 
     def mark_usage_unknown(self, operation_id: str, error_text: str) -> None:
-        """Keep full conservative reserve on network timeout / 5xx until manual reconciliation (R09)."""
         now = utc_now_iso()
         with self.transaction() as conn:
             conn.execute(
@@ -1250,7 +1432,6 @@ class EditorialDB:
             )
 
     def get_monthly_spend_usd(self, year_month: str) -> float:
-        """Sum settled + active reserved + unknown_pending_reconcile + aborted_on_restart."""
         prefix = f"{year_month}%"
         with self.connect() as conn:
             row = conn.execute(

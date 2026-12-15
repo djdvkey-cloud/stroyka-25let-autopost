@@ -760,6 +760,55 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         await router.callback_query.handlers[0].callback(cb)
         self.assertGreaterEqual(bot_mock.send_message.await_count, 2)
 
+    async def test_18_getchat_check_attempt_bound_reconcile_and_scheduler_isolation(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from editorial.bot import post_card_keyboard, verify_distinct_channels_via_telegram
+
+        # R12: getChat detects same numeric ID even when string aliases differ
+        same_bot = AsyncMock()
+        same_bot.get_chat.side_effect = [
+            SimpleNamespace(id=-100123456),
+            SimpleNamespace(id=-100123456),
+        ]
+        with self.assertRaises(RuntimeError):
+            await verify_distinct_channels_via_telegram(same_bot, self.config)
+
+        # R13: Main publish buttons hidden when allow_main_publish=False
+        p, v, _ = await self.service.create_autonomous_post(self.owner_id, "Кнопки теста")
+        kb_safe = post_card_keyboard(p, v, has_test_channel=True, allow_main_publish=False)
+        cbs = [btn.callback_data for row in kb_safe.inline_keyboard for btn in row]
+        self.assertNotIn(f"ed:approve:{p.id}:{v.id}", cbs)
+        self.assertNotIn(f"ed:pubnow:{p.id}:{v.id}", cbs)
+        self.assertIn(f"ed:pubtest:{p.id}:{v.id}", cbs)
+
+        # Rec #2: Stale reconciliation attempt_id is rejected
+        self.service.approve_post(self.owner_id, p.id, v.id)
+        self.sender.fail_on_text = TimeoutError()
+        await self.publisher.publish_approved_post(p.id, v.id)
+        self.sender.fail_on_text = None
+        with self.assertRaises(ValueError) as cm:
+            self.service.resolve_delivery_unknown(
+                self.owner_id, p.id, delivered=True, expected_attempt_id="stale999"
+            )
+        self.assertIn("STALE_DELIVERY_ATTEMPT", str(cm.exception))
+
+        # Rec #1: One failing post in process_due_schedules does NOT block the next valid post
+        p_bad, v_bad, _ = await self.service.create_autonomous_post(self.owner_id, "Битый файл")
+        bad_img = self.root / "bad_due.jpg"
+        bad_img.write_bytes(b"orig")
+        _, v_bad, _ = self.service.attach_user_media(self.owner_id, p_bad.id, str(bad_img), "photo")
+        p_ok, v_ok, _ = await self.service.create_autonomous_post(self.owner_id, "Валидный пост")
+        due = datetime.now(self.config.tz) + timedelta(minutes=5)
+        self.service.approve_post(self.owner_id, p_bad.id, v_bad.id, scheduled_at=due.isoformat())
+        self.service.approve_post(self.owner_id, p_ok.id, v_ok.id, scheduled_at=due.isoformat())
+        bad_img.write_bytes(b"corrupted")  # triggers MEDIA_INTEGRITY_ERROR on p_bad
+
+        res = await self.publisher.process_due_schedules(now=due)
+        self.assertEqual(res["published"], [p_ok.id])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(res["errors"][0][0], p_bad.id)
+
 
 if __name__ == "__main__":
     unittest.main()

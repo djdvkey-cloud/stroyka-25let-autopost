@@ -10,7 +10,7 @@ import uuid
 from .budget import BudgetGuard
 from .config import EditorialConfig
 from .db import EditorialDB
-from .memory import EditorialMemory
+from .memory import EditorialMemory, extract_tags
 from .models import (
     DeliveryMode,
     EditorialMode,
@@ -453,6 +453,9 @@ class EditorialService:
         actor_tg_id: int,
         post_id: int,
         instruction: str,
+        *,
+        expected_base_version_id: int | None = None,
+        existing_op_id: str | None = None,
     ) -> tuple[PostRecord, PostVersionRecord, MemoryScope, bool]:
         """Suspend active approval immediately, revise text, verify base version, save new version."""
         self._require_owner(actor_tg_id)
@@ -465,13 +468,17 @@ class EditorialService:
             current = self.db.get_active_version(post_id)
             if not current:
                 raise ValueError("У поста ещё нет текста для правки.")
+            if expected_base_version_id is not None and current.id != expected_base_version_id:
+                raise ValueError("BASE_VERSION_CHANGED")
 
-            op_id = f"rev-{uuid.uuid4().hex[:12]}"
-            # R05: Immediately suspend existing approval & lock post inside SQLite transaction!
-            if not self.db.start_operation(
-                post_id, op_id, "revise_text", suspend_approval=True
-            ):
-                raise OperationBusyError("Операция уже выполняется для этого поста.")
+            owns_lock = existing_op_id is None
+            op_id = existing_op_id or f"rev-{uuid.uuid4().hex[:12]}"
+            if owns_lock:
+                # R05: Immediately suspend existing approval & lock post inside SQLite transaction!
+                if not self.db.start_operation(
+                    post_id, op_id, "revise_text", suspend_approval=True
+                ):
+                    raise OperationBusyError("Операция уже выполняется для этого поста.")
             try:
                 scope, _mem_id = self.memory.record_author_instruction(instruction, post_id=post_id)
                 ctx = self.memory.build_prompt_context(post_id=post_id)
@@ -504,7 +511,8 @@ class EditorialService:
                 assert updated is not None
                 return updated, new_v, scope, warn
             finally:
-                self.db.finish_operation(post_id, op_id)
+                if owns_lock:
+                    self.db.finish_operation(post_id, op_id)
 
     def attach_user_media(
         self,
@@ -514,6 +522,7 @@ class EditorialService:
         media_type: str,
         telegram_file_id: str | None = None,
         replace_existing: bool = False,
+        expected_base_version_id: int | None = None,
     ) -> tuple[PostRecord, PostVersionRecord, MediaRecord]:
         """Attach user photo/video (free of API cost, works even at $15 budget cap!)."""
         self._require_owner(actor_tg_id)
@@ -523,6 +532,8 @@ class EditorialService:
             raise ValueError(f"Post {post_id} has no active version")
         if PostStatus(post.status) in PROTECTED_STATUSES:
             raise ValueError(f"PROTECTED_STATE:{post.status}")
+        if expected_base_version_id is not None and current.id != expected_base_version_id:
+            raise ValueError("BASE_VERSION_CHANGED")
         src = "user_video" if media_type == "video" else "user_photo"
         media = self.db.add_media(
             post_id=post_id,
@@ -742,6 +753,11 @@ class EditorialService:
         allow_reschedule: bool = False,
     ) -> tuple[PostRecord, PostVersionRecord]:
         self._require_owner(actor_tg_id)
+        # R13: Do not create production approvals/schedules while main channel publish is disabled.
+        if not self.config.allow_main_channel_publish:
+            raise PermissionDeniedError(
+                "Утверждение и постановка в боевую очередь отключены (ALLOW_MAIN_CHANNEL_PUBLISH=false)."
+            )
         version = self.db.get_version(version_id)
         if not version or version.post_id != post_id:
             raise ValueError("VERSION_NOT_FOUND")
@@ -785,7 +801,18 @@ class EditorialService:
         *,
         delivered: bool,
         note: str | None = None,
+        expected_attempt_id: str | None = None,
+        clear_partial_media: bool = False,
     ) -> PostRecord:
-        """Explicit owner-only reconciliation after manual check of Telegram channel (R02)."""
+        """Explicit owner-only reconciliation after manual check of Telegram channel (R02, R15, R16)."""
         self._require_owner(actor_tg_id)
-        return self.db.resolve_delivery_unknown(post_id, delivered=delivered, note=note)
+        ver = self.db.get_active_version(post_id)
+        tags = extract_tags(ver.text) if ver else []
+        return self.db.resolve_delivery_unknown(
+            post_id,
+            delivered=delivered,
+            note=note,
+            tags=tags,
+            expected_attempt_id=expected_attempt_id,
+            clear_partial_media=clear_partial_media,
+        )

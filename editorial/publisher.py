@@ -1,9 +1,10 @@
-"""Safe Telegram channel publisher: isolated test delivery, live media SHA check, DELIVERY_UNKNOWN."""
+"""Safe Telegram channel publisher: unconditional main gate (R12), versioned partial media (R15), isolated scheduler."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import logging
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -18,6 +19,8 @@ from .models import (
     TELEGRAM_MESSAGE_LIMIT,
     classify_delivery_mode,
 )
+
+logger = logging.getLogger("editorial.publisher")
 
 
 class TelegramSender(Protocol):
@@ -100,7 +103,7 @@ class ChannelPublisher:
     async def publish_to_test_channel(
         self, post_id: int, expected_version_id: int | None = None
     ) -> PublishOutcome:
-        """Isolated test delivery (R01): never touches approval, schedule, status or production archive."""
+        """Isolated test delivery (R01, R12): never touches approval, schedule, status or archive."""
         test_channel = self.config.test_channel_id
         if not test_channel:
             raise ValueError("TEST_CHANNEL_ID не настроен.")
@@ -118,7 +121,6 @@ class ChannelPublisher:
         if not version:
             raise ValueError("VERSION_NOT_FOUND")
 
-        # Verify live media bytes on disk before test delivery too
         self.db.verify_version_integrity(post_id, version_id)
 
         media_items = self.db.get_media_ordered(version.media_ids)
@@ -146,6 +148,13 @@ class ChannelPublisher:
         expected_version_id: int | None = None,
         override_channel: str | None = None,
     ) -> PublishOutcome:
+        # R12: Unconditionally block ALL production publishing when ALLOW_MAIN_CHANNEL_PUBLISH=false!
+        if not self.config.allow_main_channel_publish:
+            raise PermissionError(
+                "Производственная публикация отключена (ALLOW_MAIN_CHANNEL_PUBLISH=false). "
+                "Для проверок используйте изолированную отправку в тестовый канал."
+            )
+
         post = self.db.get_post(post_id)
         if not post:
             raise ValueError(f"Post {post_id} not found")
@@ -184,7 +193,8 @@ class ChannelPublisher:
         if not version or not version.approved_at or version.approved_by_tg_id != self.config.owner_tg_id:
             raise PermissionError("Публикация без действующего утверждения владельца запрещена.")
 
-        # R03: Never allow arbitrary override of approved target channel!
+        # R03 + R12: Approved target must match post target, no override allowed, and must match
+        # active CHANNEL_ID (changing CHANNEL_ID invalidates old approvals).
         approved_channel = version.approved_target_channel
         if not approved_channel or approved_channel != post.target_channel:
             raise PermissionError("Целевой канал не совпадает с утверждённым.")
@@ -193,23 +203,30 @@ class ChannelPublisher:
                 f"Переопределение утверждённого канала запрещено "
                 f"(утверждён {approved_channel}, запрошен {override_channel})."
             )
-
-        # R01: Block main channel publishing unless explicitly enabled in config.
         if (
-            approved_channel.strip().lower() == self.config.channel_id.strip().lower()
-            and not self.config.allow_main_channel_publish
-        ):
-            raise PermissionError(
-                "Публикация в основной канал отключена (ALLOW_MAIN_CHANNEL_PUBLISH=false)."
+            approved_channel.strip().lower() != self.config.channel_id.strip().lower()
+            and (
+                not self.config.test_channel_id
+                or approved_channel.strip().lower() != self.config.test_channel_id.strip().lower()
             )
+        ):
+            self.db.update_post_status(
+                post_id,
+                str(PostStatus.AWAITING_APPROVAL),
+                delivery_error=(
+                    f"Канал утверждения ({approved_channel}) не совпадает с текущей конфигурацией "
+                    f"({self.config.channel_id}); требуется новое утверждение."
+                ),
+                clear_schedule=True,
+            )
+            raise PermissionError("APPROVED_CHANNEL_CONFIG_MISMATCH")
 
-        # R03: Verify approved schedule matches current post schedule.
         if (version.approved_scheduled_at or "") != (post.scheduled_at or ""):
             raise ValueError("APPROVED_SCHEDULE_MISMATCH")
 
-        # R04: Re-verify actual bytes on disk of every attached media file right before send!
+        # R04: Verify live bytes on disk of every attached media file right before sending.
         try:
-            self.db.verify_version_integrity(post_id, version_id)
+            current_media_sha = self.db.verify_version_integrity(post_id, version_id)
         except ValueError as exc:
             self.db.update_post_status(
                 post_id,
@@ -219,6 +236,25 @@ class ChannelPublisher:
             )
             raise ValueError(f"MEDIA_INTEGRITY_ERROR:{exc}") from exc
 
+        # R15: Partial delivery media IDs are bound to a specific version & media checksum!
+        # Never reuse old partial delivery IDs for a different version or changed media set!
+        if post.published_media_ids:
+            if (
+                post.published_media_version_id != version_id
+                or post.published_media_sha256 != current_media_sha
+            ):
+                self.db.update_post_status(
+                    post_id,
+                    str(PostStatus.AWAITING_APPROVAL),
+                    delivery_error=(
+                        f"Пост содержит след частичной отправки медиа {post.published_media_ids} "
+                        f"от другой версии (v_id={post.published_media_version_id}). "
+                        "Требуется ручная сверка/очистка перед повторной отправкой."
+                    ),
+                    clear_schedule=True,
+                )
+                raise ValueError("PARTIAL_DELIVERY_MEDIA_MISMATCH")
+
         media_items = self.db.get_media_ordered(version.media_ids)
         mode = classify_delivery_mode(version.text, [m.media_type for m in media_items])
         if mode == DeliveryMode.TOO_LONG:
@@ -226,8 +262,8 @@ class ChannelPublisher:
                 f"Текст превышает {TELEGRAM_MESSAGE_LIMIT} символов и не может быть опубликован."
             )
 
-        # Atomic SQLite claim checks active_op_id IS NULL, approved_target_channel & schedule (R03, R05)
-        if not self.db.try_claim_publishing(post_id, version_id, approved_channel):
+        attempt_id = self.db.try_claim_publishing(post_id, version_id, approved_channel)
+        if attempt_id is None:
             latest = self.db.get_post(post_id) or post
             return PublishOutcome(
                 post=latest,
@@ -243,7 +279,12 @@ class ChannelPublisher:
         def _persist_media(ids: list[int]) -> None:
             nonlocal media_msg_ids
             media_msg_ids = list(ids)
-            self.db.record_media_sent(post_id, media_msg_ids)
+            self.db.record_media_sent(
+                post_id,
+                media_msg_ids,
+                version_id=version_id,
+                media_sha256=current_media_sha,
+            )
 
         try:
             media_msg_ids, text_msg_id = await self._send_by_mode(
@@ -281,7 +322,7 @@ class ChannelPublisher:
     async def process_due_schedules(
         self, now: datetime | None = None
     ) -> dict[str, list[Any]]:
-        """Publish on-time scheduled posts; hold posts overdue by > late_publish_window_minutes."""
+        """Process each scheduled post independently so one error never blocks others or backups."""
         tz = self.config.tz
         current = (now or datetime.now(tz)).astimezone(tz)
         max_late = timedelta(minutes=self.config.late_publish_window_minutes)
@@ -289,45 +330,60 @@ class ChannelPublisher:
         published_ids: list[int] = []
         overdue_ids: list[int] = []
         unknown_ids: list[int] = []
+        errors: list[tuple[int, str]] = []
+
+        # R12: If production publishing is disabled, do NOT send anything from production queue.
+        if not self.config.allow_main_channel_publish:
+            return {
+                "published": published_ids,
+                "overdue_held": overdue_ids,
+                "delivery_unknown": unknown_ids,
+                "errors": errors,
+            }
 
         scheduled = self.db.list_posts(statuses=[str(PostStatus.SCHEDULED)], limit=50)
         for post in reversed(scheduled):
-            if not post.scheduled_at or post.active_op_id is not None:
-                continue
-            sched_dt = datetime.fromisoformat(post.scheduled_at)
-            if sched_dt.tzinfo is None:
-                sched_dt = sched_dt.replace(tzinfo=tz)
-            else:
-                sched_dt = sched_dt.astimezone(tz)
+            try:
+                if not post.scheduled_at or post.active_op_id is not None:
+                    continue
+                sched_dt = datetime.fromisoformat(post.scheduled_at)
+                if sched_dt.tzinfo is None:
+                    sched_dt = sched_dt.replace(tzinfo=tz)
+                else:
+                    sched_dt = sched_dt.astimezone(tz)
 
-            if sched_dt > current:
-                continue
+                if sched_dt > current:
+                    continue
 
-            if current - sched_dt > max_late:
-                self.db.update_post_status(
-                    post.id,
-                    str(PostStatus.AWAITING_APPROVAL),
-                    delivery_error=(
-                        f"Слот {post.scheduled_at} пропущен более чем на "
-                        f"{self.config.late_publish_window_minutes} мин. Подтвердите выход или перенос."
-                    ),
-                    clear_schedule=True,
+                if current - sched_dt > max_late:
+                    self.db.update_post_status(
+                        post.id,
+                        str(PostStatus.AWAITING_APPROVAL),
+                        delivery_error=(
+                            f"Слот {post.scheduled_at} пропущен более чем на "
+                            f"{self.config.late_publish_window_minutes} мин. Подтвердите выход или перенос."
+                        ),
+                        clear_schedule=True,
+                    )
+                    overdue_ids.append(post.id)
+                    continue
+
+                outcome = await self.publish_approved_post(
+                    post.id, expected_version_id=post.active_version_id
                 )
-                overdue_ids.append(post.id)
-                continue
-
-            outcome = await self.publish_approved_post(
-                post.id, expected_version_id=post.active_version_id
-            )
-            if outcome.published:
-                published_ids.append(post.id)
-            elif outcome.post.status == PostStatus.DELIVERY_UNKNOWN:
-                unknown_ids.append(post.id)
+                if outcome.published:
+                    published_ids.append(post.id)
+                elif outcome.post.status == PostStatus.DELIVERY_UNKNOWN:
+                    unknown_ids.append(post.id)
+            except Exception as exc:
+                logger.warning("Scheduled post #%s failed: %s", post.id, exc)
+                errors.append((post.id, str(exc)))
 
         return {
             "published": published_ids,
             "overdue_held": overdue_ids,
             "delivery_unknown": unknown_ids,
+            "errors": errors,
         }
 
     def maybe_run_periodic_backup(self, now: datetime | None = None) -> Path | None:
@@ -348,7 +404,6 @@ class ChannelPublisher:
         self.db.backup_to(dest)
         self.db.set_setting("last_backup_at", current.isoformat())
 
-        # Rotate backups keeping the newest N snapshots
         keep = max(1, self.config.backup_keep_count)
         backups = sorted(self.config.backups_dir.glob("editorial_*.db"))
         for stale in backups[:-keep]:
@@ -365,7 +420,6 @@ class ChannelPublisher:
         *,
         channel_id: str | None = None,
     ) -> int:
-        """Persist Telegram Bot API message_reaction_count updates with exact ID matching (R08)."""
         return self.db.update_message_reactions(
             channel_message_id, reaction_counts, channel_id=channel_id
         )
