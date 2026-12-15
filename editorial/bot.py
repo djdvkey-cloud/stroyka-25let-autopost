@@ -47,6 +47,41 @@ from .workflow import (
 
 logger = logging.getLogger("editorial.bot")
 
+STATUS_LABELS: dict[str, str] = {
+    str(PostStatus.IDEA): "Идея",
+    str(PostStatus.DRAFT): "Черновик",
+    str(PostStatus.AWAITING_APPROVAL): "Ждёт утверждения",
+    str(PostStatus.SCHEDULED): "Запланирован",
+    str(PostStatus.PUBLISHING): "Публикуется…",
+    str(PostStatus.PUBLISHED): "Опубликован",
+    str(PostStatus.DELIVERY_UNKNOWN): "⚠️ Требует сверки",
+    str(PostStatus.REJECTED): "Отклонён",
+    str(PostStatus.FAILED): "Ошибка",
+}
+
+MODE_LABELS: dict[str, str] = {
+    "autonomous": "Автономный",
+    "verdict": "Вердикт 15 сек",
+    "initiative": "Своя мысль",
+}
+
+FORMAT_LABELS: dict[DeliveryMode, str] = {
+    DeliveryMode.TEXT_ONLY: "Только текст",
+    DeliveryMode.SINGLE_PHOTO_CAPTION: "Фото с подписью",
+    DeliveryMode.SINGLE_VIDEO_CAPTION: "Видео с подписью",
+    DeliveryMode.MEDIA_GROUP_CAPTION: "Альбом с подписью",
+    DeliveryMode.MEDIA_THEN_TEXT: "Фото + текст (2 сообщения подряд)",
+    DeliveryMode.TOO_LONG: "⚠️ Слишком длинный (>4096)",
+}
+
+
+def _status_ru(status: str) -> str:
+    return STATUS_LABELS.get(str(status), str(status))
+
+
+def _mode_ru(mode: str) -> str:
+    return MODE_LABELS.get(str(mode), str(mode))
+
 
 async def verify_distinct_channels_via_telegram(bot: Bot, config: EditorialConfig) -> tuple[int, int | None]:
     """R12: Compare actual numeric chat.id via Telegram getChat (username vs numeric ID)."""
@@ -192,16 +227,16 @@ def post_card_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🧪 Проверка в тест-канале", callback_data=f"ed:pubtest:{pid}:{vid}"
+                    text=f"🧪 В тест-канал (#{pid})", callback_data=f"ed:pubtest:{pid}:{vid}"
                 )
             ]
         )
     rows.extend(
         [
             [
-                InlineKeyboardButton(text="🎤 Правка", callback_data=f"ed:revise:{pid}:{vid}"),
-                InlineKeyboardButton(text="🖼 Фото OpenAI", callback_data=f"ed:img:{pid}:{vid}:std"),
-                InlineKeyboardButton(text="✨ HQ фото", callback_data=f"ed:img:{pid}:{vid}:hq"),
+                InlineKeyboardButton(text=f"🎤 Правка (#{pid})", callback_data=f"ed:revise:{pid}:{vid}"),
+                InlineKeyboardButton(text=f"🖼 Фото (#{pid})", callback_data=f"ed:img:{pid}:{vid}:std"),
+                InlineKeyboardButton(text=f"✨ HQ (#{pid})", callback_data=f"ed:img:{pid}:{vid}:hq"),
             ],
             [
                 InlineKeyboardButton(
@@ -213,9 +248,9 @@ def post_card_keyboard(
             ],
             [
                 InlineKeyboardButton(
-                    text="📎 Загрузить свои медиа", callback_data=f"ed:media:{pid}:{vid}"
+                    text=f"📎 Свои медиа (#{pid})", callback_data=f"ed:media:{pid}:{vid}"
                 ),
-                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"ed:reject:{pid}:{vid}"),
+                InlineKeyboardButton(text=f"❌ Отклонить (#{pid})", callback_data=f"ed:reject:{pid}:{vid}"),
             ],
         ]
     )
@@ -259,11 +294,13 @@ def build_editorial_router(
         mode = classify_delivery_mode(version.text, [m.media_type for m in media_items])
         summary = budget.get_summary(post_id=post.id)
 
+        topic_short = post.topic[:80]
         header = (
-            f"🏗 ИИ-редакция | Пост #{post.id} (v{version.version_no})\n"
-            f"Статус: {post.status} · Режим: {post.mode}\n"
-            f"Длина: {len(version.text)} симв. · Формат: {mode.value}\n"
-            f"Оценочный расход поста: ~${summary.get('post_spend_usd', 0.0):.2f} · "
+            f"🏗 Пост #{post.id} (версия {version.version_no})\n"
+            f"📌 Тема: {topic_short}\n"
+            f"Статус: {_status_ru(post.status)} · Режим: {_mode_ru(post.mode)}\n"
+            f"Длина: {len(version.text)} симв. · Формат: {FORMAT_LABELS.get(mode, mode.value)}\n"
+            f"Расход поста: ~${summary.get('post_spend_usd', 0.0):.2f} · "
             f"Месяц: ~${summary['monthly_spend_usd']:.2f}/${summary['monthly_limit_usd']:.2f}"
         )
         if post.scheduled_at:
@@ -277,10 +314,10 @@ def build_editorial_router(
             )
 
         preview_banner = (
-            f"👁 Предпросмотр поста #{post.id} (v{version.version_no}) — ниже 2 сообщения, "
-            "именно так длинный пост выйдет в канале (сначала фото/медиа, сразу под ним текст):"
+            f"👁 Предпросмотр · Пост #{post.id} «{post.topic[:55]}» (v{version.version_no})\n"
+            "Ниже 2 сообщения подряд (фото + текст) — ровно так длинный пост выйдет в канале:"
             if mode == DeliveryMode.MEDIA_THEN_TEXT
-            else f"👁 Предпросмотр поста #{post.id} (v{version.version_no}) — так пост выйдет в канале:"
+            else f"👁 Предпросмотр · Пост #{post.id} «{post.topic[:55]}» (v{version.version_no}) — так выйдет в канале:"
         )
         await bot.send_message(owner_chat, preview_banner)
 
@@ -323,19 +360,23 @@ def build_editorial_router(
 
     async def send_queue_view() -> None:
         owner_chat = config.owner_tg_id
-        posts = db.list_posts(limit=10)
+        all_posts = db.list_posts(limit=25)
+        posts = [p for p in all_posts if p.status != PostStatus.REJECTED][:10]
         if not posts:
-            await bot.send_message(owner_chat, "Очередь пуста.", reply_markup=main_menu_keyboard())
+            await bot.send_message(
+                owner_chat, "Активных черновиков пока нет.", reply_markup=main_menu_keyboard()
+            )
             return
-        lines = ["📋 Последние материалы (нажмите, чтобы открыть карточку):"]
+        lines = ["📋 Активные материалы (нажмите, чтобы открыть карточку):"]
         rows: list[list[InlineKeyboardButton]] = []
         for p in posts:
             slot = f" | 📅 {p.scheduled_at[:16]}" if p.scheduled_at else ""
-            lines.append(f"• #{p.id} [{p.status}] {p.topic[:50]}{slot}")
+            st_ru = _status_ru(p.status)
+            lines.append(f"• #{p.id} [{st_ru}] {p.topic[:55]}{slot}")
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"📄 #{p.id} [{p.status}] {p.topic[:32]}",
+                        text=f"📄 #{p.id} · {p.topic[:34]}",
                         callback_data=f"ed:open:{p.id}",
                     )
                 ]
@@ -649,9 +690,8 @@ def build_editorial_router(
                     )
                     await bot.send_message(
                         owner_chat,
-                        f"🧪 Отправлено в тест-канал {config.test_channel_id} "
-                        f"(пост #{post_id}, v_id={version_id}, msg_ids={outcome.test_message_ids}).\n"
-                        "Рабочий статус, расписание и архив не изменены.",
+                        f"🧪 Пост #{post_id} «{post.topic[:55]}» отправлен в закрытый тестовый чат!\n"
+                        "Проверьте, как он выглядит. Рабочий статус, расписание и архив не изменены.",
                     )
                 except Exception as exc:
                     await bot.send_message(owner_chat, f"❌ Ошибка тестовой отправки: {exc}")
