@@ -817,6 +817,67 @@ class EditorialV01TestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(res["errors"]), 1)
         self.assertEqual(res["errors"][0][0], p_bad.id)
 
+    async def test_19_field_fixes_citations_vision_json_slash_guard_and_auto_topic(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from editorial.bot import build_editorial_router
+        from editorial.providers import _parse_vision_json, strip_inline_citations
+
+        # 1. Strip OpenAI web_search markdown citations while preserving paragraphs
+        dirty = (
+            "Защитный слой бетона нужен для защиты арматуры. "
+            "([concrete.org](https://www.concrete.org/test.pdf?utm_source=openai#page=6))\n\n"
+            "Второй абзац со ссылкой [site.ru](https://example.org/a) и хвостом."
+        )
+        cleaned = strip_inline_citations(dirty)
+        self.assertNotIn("concrete.org", cleaned)
+        self.assertNotIn("http", cleaned)
+        self.assertIn("Защитный слой бетона нужен для защиты арматуры.\n\nВторой абзац со ссылкой и хвостом.", cleaned)
+
+        # 2. Vision JSON parser handles fenced JSON and truncated/empty output gracefully
+        fenced = '```json\n{"approved": true, "issues": [], "improved_prompt": null}\n```'
+        self.assertTrue(_parse_vision_json(fenced)["approved"])
+        broken = _parse_vision_json('{"approved":false,"issues":["обрезано')
+        self.assertFalse(broken["approved"])
+        self.assertNotIn("Non-JSON verdict", broken["issues"][0])
+
+        # 3. Autonomous post without topic_hint derives readable topic & strips citations
+        self.providers.next_text = (
+            "Защитный слой бетона на площадке.\n\n"
+            "Важная деталь ([concrete.org](https://concrete.org/1.pdf?utm_source=openai))."
+        )
+        p_auto, v_auto, _ = await self.service.create_autonomous_post(self.owner_id)
+        self.assertEqual(p_auto.topic, "Защитный слой бетона на площадке.")
+        self.assertNotIn("concrete.org", v_auto.text)
+
+        # 4. Unknown slash commands never trigger paid post generation
+        bot_mock = AsyncMock()
+        router = build_editorial_router(
+            config=self.config,
+            db=self.db,
+            memory=self.memory,
+            budget=self.budget,
+            service=self.service,
+            publisher=self.publisher,
+            providers=self.providers,
+            bot=bot_mock,
+        )
+        before_posts = len(self.db.list_posts(limit=50))
+        slash_msg = SimpleNamespace(
+            text="/memory",
+            caption=None,
+            voice=None,
+            photo=None,
+            video=None,
+            from_user=SimpleNamespace(id=self.owner_id),
+            chat=SimpleNamespace(id=self.owner_id, type="private"),
+            answer=AsyncMock(),
+        )
+        # Last message handler is on_owner_input
+        await router.message.handlers[-1].callback(slash_msg)
+        self.assertEqual(len(self.db.list_posts(limit=50)), before_posts)
+        slash_msg.answer.assert_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

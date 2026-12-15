@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.types import BotCommand
 
 from editorial.bot import (
     AiogramTelegramSender,
@@ -65,6 +66,16 @@ async def run() -> None:
     )
 
     bot = Bot(token=config.bot_token)
+    try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="menu", description="Главное меню редакции"),
+                BotCommand(command="queue", description="Очередь и черновики постов"),
+                BotCommand(command="budget", description="Расходы API и модели"),
+            ]
+        )
+    except Exception:
+        logger.exception("Failed to register bot commands")
     if config.test_channel_id:
         await verify_distinct_channels_via_telegram(bot, config)
     publisher = ChannelPublisher(config, db, AiogramTelegramSender(bot))

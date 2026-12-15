@@ -30,6 +30,7 @@ from .providers import (
     SpeechProvider,
     TextProvider,
     VisionProvider,
+    strip_inline_citations,
 )
 
 
@@ -159,7 +160,8 @@ class EditorialService:
             if post_id is not None and sources:
                 for src in sources:
                     self.memory.add_source(src, post_id=post_id)
-            return res.text, res.cost_usd, reservation.warning_triggered, sources
+            clean_text = strip_inline_citations(res.text)
+            return clean_text, res.cost_usd, reservation.warning_triggered, sources
         except ConfirmedNoChargeError as exc:
             self.budget.fail_no_charge(reservation.operation_id, str(exc))
             raise
@@ -216,14 +218,17 @@ class EditorialService:
                 "Ты главный редактор авторского Telegram-канала «25 лет стройки».\n"
                 "РЕЖИМ: Автономная редакция (без нового комментария автора).\n"
                 "ЗАПРЕЩЕНО придумывать личный опыт, вымышленные объекты, даты и позицию автора. "
-                "Пиши честный, содержательный инженерно-аналитический разбор по теме.\n\n"
+                "Пиши честный, содержательный инженерно-аналитический разбор по теме.\n"
+                "Ориентируйся на российские строительные нормы (СП, ГОСТ) и практику РФ. "
+                "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО вставлять в текст поста ссылки, URL, названия сайтов, "
+                "markdown-цитаты и ссылки на иностранные PDF-документы.\n\n"
                 + ctx
             )
             user_prompt = (
                 f"Подготовь готовый пост для канала «25 лет стройки».\n"
                 f"Ориентир темы: {topic}.\n"
                 "Ориентируйся на длину 1200–1850 символов (не более 3800 символов), короткие абзацы, "
-                "практический вывод, вопрос читателям и 2–3 уместных хештега."
+                "практический вывод, вопрос читателям и 2–3 уместных хештега. Без ссылок и URL."
             )
             draft_text, _cost, warn, _sources = await self._run_paid_text(
                 kind="text",
@@ -232,6 +237,10 @@ class EditorialService:
                 user_prompt=user_prompt,
                 use_search=True,
             )
+            if not topic_hint:
+                first_line = next((ln.strip() for ln in draft_text.splitlines() if ln.strip()), "")
+                if first_line:
+                    self.db.update_post_topic(post.id, first_line[:72])
             version = self.db.create_version(
                 post_id=post.id,
                 text=draft_text,
@@ -258,7 +267,8 @@ class EditorialService:
         ctx = self.memory.build_prompt_context()
         system_prompt = (
             "Ты редактор канала «25 лет стройки». Предложи 1 острую, живую тему и ровно 1 короткий "
-            "вопрос автору на 15 секунд голосового ответа. Не повторяй архивные темы.\n"
+            "вопрос автору на 15 секунд голосового ответа. Не повторяй архивные темы. "
+            "Ориентируйся на практику строительства в РФ (СП, ГОСТ). Без ссылок и URL.\n"
             "Формат ответа строго в 2 строки:\n"
             "ТЕМА: <короткий заголовок>\n"
             "ВОПРОС: <один точный вопрос практику>\n\n"

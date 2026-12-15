@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import json
+import re
 from typing import Any, Protocol
 
 import aiohttp
@@ -92,6 +93,55 @@ MODEL_TOKEN_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-6.2-sol": (5.0, 15.0),
     "gpt-6.3-astra": (10.0, 30.0),
 }
+
+
+def strip_inline_citations(text: str) -> str:
+    """Remove auto-injected web_search markdown citations and OpenAI tracking URLs from post text."""
+    cleaned = text or ""
+    # Parenthesized markdown citations: ([domain.com](https://...)) or multiple comma-separated
+    cleaned = re.sub(
+        r"[ \t]*\(\s*(?:\[[^\]]+\]\(https?://[^)\s]+\)\s*[,;]?\s*)+\)",
+        "",
+        cleaned,
+    )
+    # Standalone markdown links: [domain.com](https://...)
+    cleaned = re.sub(r"[ \t]*\[[^\]]+\]\(https?://[^)\s]+\)", "", cleaned)
+    # Bare OpenAI web_search tracking URLs
+    cleaned = re.sub(r"[ \t]*\(?https?://[^\s)]*utm_source=openai[^\s)]*\)?", "", cleaned)
+    # Tidy horizontal spacing before punctuation while preserving paragraph newlines
+    cleaned = re.sub(r"[ \t]+([.,!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = "\n".join(line.rstrip() for line in cleaned.splitlines())
+    return cleaned.strip()
+
+
+def _parse_vision_json(raw: str) -> dict[str, Any]:
+    cleaned = (raw or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(cleaned[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return {
+        "approved": False,
+        "issues": [
+            "Автоматическая проверка изображения не вернула структурированный ответ — оцените фото визуально."
+        ],
+        "improved_prompt": None,
+    }
 
 
 def _extract_response_text_and_sources(data: dict[str, Any]) -> tuple[str, list[str]]:
@@ -202,6 +252,7 @@ class OpenAIProviders:
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
         text, sources = _extract_response_text_and_sources(data)
+        text = strip_inline_citations(text)
         return TextResult(
             text=text,
             model=model,
@@ -229,6 +280,7 @@ class OpenAIProviders:
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
         text, sources = _extract_response_text_and_sources(data)
+        text = strip_inline_citations(text)
         return TextResult(
             text=text,
             model=model,
@@ -290,7 +342,8 @@ class OpenAIProviders:
         rubric = (
             "Ты строгий инженер-строитель и фоторедактор. Проверь изображение на строительную "
             "достоверность (краны, опалубка, арматура, СИЗ/каски, геометрия, отсутствие мусорных "
-            "надписей и невозможных конструкций). Верни СТРОГО JSON без markdown: "
+            "надписей и невозможных конструкций). Пиши кратко (до 2 коротких замечаний). "
+            "Верни СТРОГО JSON без markdown: "
             '{"approved": true|false, "issues": ["..."], "improved_prompt": "..." или null}.'
         )
         data = await self._post_responses(
@@ -319,14 +372,7 @@ class OpenAIProviders:
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
         raw, _sources = _extract_response_text_and_sources(data)
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = {
-                "approved": False,
-                "issues": [f"Non-JSON verdict: {raw[:160]}"],
-                "improved_prompt": None,
-            }
+        parsed = _parse_vision_json(raw)
         return VisionResult(
             approved=bool(parsed.get("approved", False)),
             issues=[str(x) for x in (parsed.get("issues") or [])],

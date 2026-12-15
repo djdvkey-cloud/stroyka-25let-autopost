@@ -18,6 +18,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    LinkPreviewOptions,
 )
 
 from .budget import BudgetExceededError, BudgetGuard
@@ -76,7 +77,11 @@ class AiogramTelegramSender(TelegramSender):
         return FSInputFile(media.file_path)
 
     async def send_text(self, chat_id: str, text: str) -> int:
-        msg = await self.bot.send_message(chat_id=chat_id, text=text)
+        msg = await self.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
         return int(msg.message_id)
 
     async def send_photo(
@@ -271,9 +276,18 @@ def build_editorial_router(
                 "нужно сократить или разделить на 2 поста."
             )
 
+        preview_banner = (
+            f"👁 Предпросмотр поста #{post.id} (v{version.version_no}) — ниже 2 сообщения, "
+            "именно так длинный пост выйдет в канале (сначала фото/медиа, сразу под ним текст):"
+            if mode == DeliveryMode.MEDIA_THEN_TEXT
+            else f"👁 Предпросмотр поста #{post.id} (v{version.version_no}) — так пост выйдет в канале:"
+        )
+        await bot.send_message(owner_chat, preview_banner)
+
         sender = AiogramTelegramSender(bot)
+        no_preview = LinkPreviewOptions(is_disabled=True)
         if mode == DeliveryMode.TEXT_ONLY:
-            await bot.send_message(owner_chat, version.text)
+            await bot.send_message(owner_chat, version.text, link_preview_options=no_preview)
         elif mode == DeliveryMode.SINGLE_PHOTO_CAPTION:
             await sender.send_photo(str(owner_chat), media_items[0], caption=version.text)
         elif mode == DeliveryMode.SINGLE_VIDEO_CAPTION:
@@ -288,9 +302,13 @@ def build_editorial_router(
                     await sender.send_photo(str(owner_chat), media_items[0], caption=None)
             else:
                 await sender.send_media_group(str(owner_chat), media_items, caption=None)
-            await bot.send_message(owner_chat, version.text)
+            await bot.send_message(owner_chat, version.text, link_preview_options=no_preview)
         else:
-            await bot.send_message(owner_chat, version.text[:4000] + "\n…[обрезано в превью]")
+            await bot.send_message(
+                owner_chat,
+                version.text[:4000] + "\n…[обрезано в превью]",
+                link_preview_options=no_preview,
+            )
 
         await bot.send_message(
             owner_chat,
@@ -301,6 +319,45 @@ def build_editorial_router(
                 has_test_channel=bool(config.test_channel_id),
                 allow_main_publish=config.allow_main_channel_publish,
             ),
+        )
+
+    async def send_queue_view() -> None:
+        owner_chat = config.owner_tg_id
+        posts = db.list_posts(limit=10)
+        if not posts:
+            await bot.send_message(owner_chat, "Очередь пуста.", reply_markup=main_menu_keyboard())
+            return
+        lines = ["📋 Последние материалы (нажмите, чтобы открыть карточку):"]
+        rows: list[list[InlineKeyboardButton]] = []
+        for p in posts:
+            slot = f" | 📅 {p.scheduled_at[:16]}" if p.scheduled_at else ""
+            lines.append(f"• #{p.id} [{p.status}] {p.topic[:50]}{slot}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"📄 #{p.id} [{p.status}] {p.topic[:32]}",
+                        callback_data=f"ed:open:{p.id}",
+                    )
+                ]
+            )
+        rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="ed:menu")])
+        await bot.send_message(
+            owner_chat, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        )
+
+    async def send_budget_view() -> None:
+        owner_chat = config.owner_tg_id
+        s = budget.get_summary()
+        await bot.send_message(
+            owner_chat,
+            "💰 Оценочный бюджет и модели (v0.1)\n"
+            f"Расход за месяц (оценка): ~${s['monthly_spend_usd']:.2f} / ${s['monthly_limit_usd']:.2f}\n"
+            f"Порог предупреждения: ${s['warn_threshold_usd']:.2f}\n"
+            "*(Рекомендуется дополнительно задать жёсткий лимит в OpenAI Dashboard.)*\n"
+            f"Текст/Vision: {config.openai_text_model}\n"
+            f"Фото: {config.openai_image_model_default} (HQ: {config.openai_image_model_hq})\n"
+            f"Речь: {config.openai_stt_model}",
+            reply_markup=main_menu_keyboard(),
         )
 
     @router.message(Command("start", "menu"))
@@ -318,10 +375,28 @@ def build_editorial_router(
         await message.answer(
             "🏗 Редакция «25 лет стройки» (v0.1)\n"
             f"Канал: {config.channel_id} (публикация: {main_flag})\n"
-            f"Оценочный бюджет месяца: ~${summary['monthly_spend_usd']:.2f} / ${summary['monthly_limit_usd']:.2f}"
+            f"Оценочный бюджет месяца: ~${summary['monthly_spend_usd']:.2f} / ${summary['monthly_limit_usd']:.2f}\n\n"
+            "Как пользоваться:\n"
+            "• 🤖 Автономный пост — бот сам выберет тему и напишет пост\n"
+            "• 💡 Вердикт (15 сек) — бот задаст 1 вопрос, вы наговорите короткий ответ\n"
+            "• ✍️ Своя мысль — пришлите текст, голос или фото со стройки"
             + prof_note,
             reply_markup=main_menu_keyboard(),
         )
+
+    @router.message(Command("queue"))
+    async def cmd_queue(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        await send_queue_view()
+
+    @router.message(Command("budget"))
+    async def cmd_budget(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        await send_budget_view()
 
     @router.callback_query(F.data.startswith("ed:"))
     async def on_callback(query: types.CallbackQuery) -> None:
@@ -337,27 +412,7 @@ def build_editorial_router(
 
         if action == "queue":
             await query.answer()
-            posts = db.list_posts(limit=10)
-            if not posts:
-                await bot.send_message(owner_chat, "Очередь пуста.", reply_markup=main_menu_keyboard())
-                return
-            lines = ["📋 Последние материалы (нажмите, чтобы открыть карточку):"]
-            rows: list[list[InlineKeyboardButton]] = []
-            for p in posts:
-                slot = f" | 📅 {p.scheduled_at[:16]}" if p.scheduled_at else ""
-                lines.append(f"• #{p.id} [{p.status}] {p.topic[:50]}{slot}")
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            text=f"📄 #{p.id} [{p.status}] {p.topic[:32]}",
-                            callback_data=f"ed:open:{p.id}",
-                        )
-                    ]
-                )
-            rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="ed:menu")])
-            await bot.send_message(
-                owner_chat, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
-            )
+            await send_queue_view()
             return
 
         if action == "menu":
@@ -416,18 +471,7 @@ def build_editorial_router(
 
         if action == "budget":
             await query.answer()
-            s = budget.get_summary()
-            await bot.send_message(
-                owner_chat,
-                "💰 Оценочный бюджет и модели (v0.1)\n"
-                f"Расход за месяц (оценка): ~${s['monthly_spend_usd']:.2f} / ${s['monthly_limit_usd']:.2f}\n"
-                f"Порог предупреждения: ${s['warn_threshold_usd']:.2f}\n"
-                "*(Рекомендуется дополнительно задать жёсткий лимит в OpenAI Dashboard.)*\n"
-                f"Текст/Vision: {config.openai_text_model}\n"
-                f"Фото: {config.openai_image_model_default} (HQ: {config.openai_image_model_hq})\n"
-                f"Речь: {config.openai_stt_model}",
-                reply_markup=main_menu_keyboard(),
-            )
+            await send_budget_view()
             return
 
         if action == "export":
@@ -677,7 +721,8 @@ def build_editorial_router(
             await query.answer("Генерирую иллюстрацию…")
             await bot.send_message(
                 owner_chat,
-                f"🖼 Генерирую иллюстрацию ({'Sunburst HQ' if hq else 'Flare'}) и проверяю достоверность…",
+                f"🖼 Генерирую иллюстрацию для поста #{post_id} "
+                f"({'Sunburst HQ' if hq else 'Flare'}) и проверяю достоверность…",
             )
 
             async def _img() -> None:
@@ -733,6 +778,21 @@ def build_editorial_router(
             return
         assert uid is not None
         owner_chat = config.owner_tg_id
+
+        # Ignore unknown slash-commands so they never trigger paid post generation!
+        if (
+            not message.voice
+            and not message.photo
+            and not message.video
+            and (message.text or "").strip().startswith("/")
+        ):
+            pending_input.pop(uid, None)
+            await message.answer(
+                "Неизвестная команда. Доступны /menu, /queue и /budget — все действия также по кнопкам ниже.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
         mode_action, target_post_id, base_version_id = pending_input.pop(
             uid, ("initiative", None, None)
         )

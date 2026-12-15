@@ -455,6 +455,16 @@ class EditorialDB:
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self._row_to_post(row) if row else None
 
+    def update_post_topic(self, post_id: int, topic: str) -> None:
+        cleaned = (topic or "").strip()[:120]
+        if not cleaned:
+            return
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE posts SET topic = ?, updated_at = ? WHERE id = ?",
+                (cleaned, utc_now_iso(), post_id),
+            )
+
     def list_posts(self, statuses: list[str] | None = None, limit: int = 20) -> list[PostRecord]:
         with self.connect() as conn:
             if statuses:

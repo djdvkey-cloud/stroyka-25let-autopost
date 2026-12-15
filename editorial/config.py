@@ -29,8 +29,8 @@ class EditorialConfig:
     openai_image_model_default: str = "gpt-image-2.6-flare"
     openai_image_model_hq: str = "gpt-image-2.6-sunburst"
     openai_stt_model: str = "gpt-transcribe"
-    max_output_tokens_text: int = 2200
-    max_output_tokens_vision: int = 500
+    max_output_tokens_text: int = 2400
+    max_output_tokens_vision: int = 1600
     max_prompt_chars: int = 16000
     data_dir: Path = Path("/data")
     editorial_profile_path: Path | None = None
@@ -113,8 +113,8 @@ class EditorialConfig:
                 "OPENAI_IMAGE_MODEL_HQ", "gpt-image-2.6-sunburst"
             ).strip(),
             openai_stt_model=os.getenv("OPENAI_STT_MODEL", "gpt-transcribe").strip(),
-            max_output_tokens_text=int(os.getenv("MAX_OUTPUT_TOKENS_TEXT", "2200")),
-            max_output_tokens_vision=int(os.getenv("MAX_OUTPUT_TOKENS_VISION", "500")),
+            max_output_tokens_text=int(os.getenv("MAX_OUTPUT_TOKENS_TEXT", "2400")),
+            max_output_tokens_vision=int(os.getenv("MAX_OUTPUT_TOKENS_VISION", "1600")),
             max_prompt_chars=int(os.getenv("MAX_PROMPT_CHARS", "16000")),
             data_dir=data_dir,
             editorial_profile_path=Path(profile_raw) if profile_raw else None,
