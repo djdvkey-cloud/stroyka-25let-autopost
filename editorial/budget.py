@@ -24,7 +24,10 @@ DEFAULT_ESTIMATES_USD: dict[str, float] = {
     "vision": 0.06,
     "image_flare": 0.10,
     "image_sunburst": 0.25,
+    "image_edit": 0.25,
     "stt": 0.03,
+    "tts": 0.03,
+    "assistant_chat": 0.12,
 }
 
 

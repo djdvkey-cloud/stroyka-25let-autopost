@@ -71,9 +71,13 @@ async def run() -> None:
     try:
         await bot.set_my_commands(
             [
-                BotCommand(command="menu", description="Главное меню редакции"),
-                BotCommand(command="queue", description="Очередь и черновики постов"),
-                BotCommand(command="budget", description="Расходы API и модели"),
+                BotCommand(command="assistant", description="🎙 Личный помощник (голос, фото, PDF)"),
+                BotCommand(command="studio", description="🎨 Студия картинок (открытки, дом, аватарки)"),
+                BotCommand(command="memory", description="🧠 Личная память помощника"),
+                BotCommand(command="new", description="🧹 Начать новый диалог"),
+                BotCommand(command="editorial", description="📢 Редакция «25 лет стройки»"),
+                BotCommand(command="menu", description="📋 Меню текущего режима"),
+                BotCommand(command="budget", description="💰 Расходы API и модели"),
             ]
         )
     except Exception:

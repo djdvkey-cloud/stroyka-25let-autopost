@@ -60,6 +60,15 @@ class SpeechResult:
     is_estimated: bool = True
 
 
+@dataclass(frozen=True)
+class AudioSpeechResult:
+    audio_bytes: bytes
+    model: str
+    voice: str
+    cost_usd: float = 0.0
+    is_estimated: bool = True
+
+
 class TextProvider(Protocol):
     async def generate(
         self,
@@ -291,7 +300,9 @@ class OpenAIProviders:
             sources=sources or None,
         )
 
-    async def generate_image(self, prompt: str, high_quality: bool = False) -> ImageResult:
+    async def generate_image(
+        self, prompt: str, high_quality: bool = False, *, size: str = "1536x1024"
+    ) -> ImageResult:
         model = (
             self.config.openai_image_model_hq
             if high_quality
@@ -302,7 +313,7 @@ class OpenAIProviders:
         payload = {
             "model": model,
             "prompt": prompt[:3500],
-            "size": "1536x1024",
+            "size": size,
             "output_format": "jpeg",
         }
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
@@ -407,6 +418,160 @@ class OpenAIProviders:
             text=str(data.get("text") or "").strip(),
             model=model,
             cost_usd=cost,
+            is_estimated=True,
+        )
+
+    async def chat(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        *,
+        image_bytes_list: list[bytes] | None = None,
+        use_web_search: bool = True,
+    ) -> TextResult:
+        """Multi-turn personal assistant chat via Responses API with optional Web Search and Vision."""
+        model = self.config.openai_text_model
+        input_items: list[dict[str, Any]] = [
+            {"role": "system", "content": self._bound_prompt(system_prompt)}
+        ]
+        safe_msgs = [m for m in messages if (m.get("content") or "").strip()]
+        if not safe_msgs:
+            safe_msgs = [{"role": "user", "content": "Привет!"}]
+
+        for idx, msg in enumerate(safe_msgs):
+            role = "assistant" if msg.get("role") == "assistant" else "user"
+            txt = self._bound_prompt(str(msg.get("content") or ""))
+            is_last_user = idx == len(safe_msgs) - 1 and role == "user"
+            if is_last_user and image_bytes_list:
+                content: Any = [{"type": "input_text", "text": txt}]
+                for raw_img in image_bytes_list[:3]:
+                    b64 = base64.b64encode(raw_img).decode("ascii")
+                    content.append(
+                        {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}
+                    )
+                input_items.append({"role": role, "content": content})
+            else:
+                input_items.append({"role": role, "content": txt})
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_output_tokens": self.config.max_output_tokens_text,
+            "input": input_items,
+        }
+        if use_web_search:
+            payload["tools"] = [{"type": "web_search_preview"}]
+
+        data = await self._post_responses(payload)
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        text, sources = _extract_response_text_and_sources(data)
+        text = strip_inline_citations(text)
+        extra = 0.015 if use_web_search else 0.0
+        return TextResult(
+            text=text,
+            model=model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=_estimate_token_cost(model, in_tok, out_tok) + extra,
+            is_estimated=True,
+            sources=sources or None,
+        )
+
+    async def edit_image(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        *,
+        high_quality: bool = True,
+        size: str = "auto",
+    ) -> ImageResult:
+        """Edit or restyle a user-provided photo via OpenAI /images/edits (multipart)."""
+        model = (
+            self.config.openai_image_model_hq
+            if high_quality
+            else self.config.openai_image_model_default
+        )
+        url = f"{self.config.openai_base_url}/images/edits"
+        form = aiohttp.FormData()
+        form.add_field("model", model)
+        form.add_field("prompt", prompt[:3500])
+        form.add_field("size", size)
+        form.add_field("output_format", "jpeg")
+        form.add_field("image[]", image_bytes, filename="photo.jpg", content_type="image/jpeg")
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            async with session.post(url, headers=self._headers(), data=form) as resp:
+                data = await resp.json()
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    raise ConfirmedNoChargeError(
+                        f"OpenAI /images/edits HTTP {resp.status}: {data}"
+                    )
+                if resp.status >= 400:
+                    raise RuntimeError(f"OpenAI /images/edits HTTP {resp.status}: {data}")
+        item = (data.get("data") or [{}])[0]
+        b64 = item.get("b64_json")
+        if not b64:
+            raise RuntimeError("OpenAI image edit response did not contain b64_json")
+        img_bytes = base64.b64decode(b64)
+        usage = data.get("usage") or {}
+        if usage:
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            cost = max(0.06, _estimate_token_cost(model, in_tok, out_tok))
+        else:
+            cost = 0.24 if high_quality else 0.10
+        return ImageResult(
+            image_bytes=img_bytes,
+            model=model,
+            revised_prompt=item.get("revised_prompt"),
+            cost_usd=cost,
+            is_estimated=True,
+        )
+
+    async def synthesize_speech(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        instructions: str | None = None,
+    ) -> AudioSpeechResult:
+        """Convert Russian text into Telegram-ready OGG/Opus voice message via /audio/speech."""
+        model = self.config.openai_tts_model
+        chosen_voice = (voice or self.config.openai_tts_voice or "coral").strip()
+        clean_text = (text or "").strip()[:3800]
+        if not clean_text:
+            raise ConfirmedNoChargeError("Пустой текст для озвучки.")
+        url = f"{self.config.openai_base_url}/audio/speech"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        payload: dict[str, Any] = {
+            "model": model,
+            "voice": chosen_voice,
+            "input": clean_text,
+            "response_format": "opus",
+        }
+        if "mini-tts" in model.lower():
+            payload["instructions"] = (
+                instructions
+                or "Говори по-русски естественно, тепло, спокойно и выразительно, без роботизированных пауз."
+            )
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            async with session.post(url, headers=headers, json=payload) as resp:
+                if resp.status in CONFIRMED_NO_CHARGE_HTTP:
+                    err_txt = await resp.text()
+                    raise ConfirmedNoChargeError(f"OpenAI /audio/speech HTTP {resp.status}: {err_txt[:300]}")
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    raise RuntimeError(f"OpenAI /audio/speech HTTP {resp.status}: {err_txt[:300]}")
+                audio_bytes = await resp.read()
+        if not audio_bytes:
+            raise RuntimeError("OpenAI /audio/speech returned empty audio")
+        # ~$0.015 per 1K chars conservative estimate
+        est_cost = round(max(0.005, (len(clean_text) / 1000.0) * 0.015), 4)
+        return AudioSpeechResult(
+            audio_bytes=audio_bytes,
+            model=model,
+            voice=chosen_voice,
+            cost_usd=est_cost,
             is_estimated=True,
         )
 

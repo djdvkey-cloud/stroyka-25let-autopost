@@ -29,6 +29,10 @@ class EditorialConfig:
     openai_image_model_default: str = "gpt-image-2.6-flare"
     openai_image_model_hq: str = "gpt-image-2.6-sunburst"
     openai_stt_model: str = "gpt-transcribe"
+    openai_tts_model: str = "gpt-4o-mini-tts"
+    openai_tts_voice: str = "coral"
+    default_bot_mode: str = "editorial"
+    assistant_max_history: int = 14
     enable_strict_editor: bool = False
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
@@ -117,6 +121,10 @@ class EditorialConfig:
                 "OPENAI_IMAGE_MODEL_HQ", "gpt-image-2.6-sunburst"
             ).strip(),
             openai_stt_model=os.getenv("OPENAI_STT_MODEL", "gpt-transcribe").strip(),
+            openai_tts_model=os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip(),
+            openai_tts_voice=os.getenv("OPENAI_TTS_VOICE", "coral").strip(),
+            default_bot_mode=(os.getenv("DEFAULT_BOT_MODE", "editorial").strip().lower() or "editorial"),
+            assistant_max_history=int(os.getenv("ASSISTANT_MAX_HISTORY", "14")),
             enable_strict_editor=_parse_bool(os.getenv("ENABLE_STRICT_EDITOR"), default=False),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             gemini_base_url=os.getenv(

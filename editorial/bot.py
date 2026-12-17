@@ -21,6 +21,7 @@ from aiogram.types import (
     LinkPreviewOptions,
 )
 
+from .assistant import PersonalAssistantService, extract_document_text
 from .budget import BudgetExceededError, BudgetGuard
 from .config import EditorialConfig
 from .db import EditorialDB
@@ -161,9 +162,73 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📋 Очередь и статусы", callback_data="ed:queue"),
             ],
             [
-                InlineKeyboardButton(text="💰 Бюджет и модели", callback_data="ed:budget"),
-                InlineKeyboardButton(text="💾 Экспорт памяти", callback_data="ed:export"),
+                InlineKeyboardButton(text="💰 Бюджет", callback_data="ed:budget"),
+                InlineKeyboardButton(text="💾 Память", callback_data="ed:export"),
+                InlineKeyboardButton(text="🎙 Помощник", callback_data="as:mode:assistant"),
             ],
+        ]
+    )
+
+
+def assistant_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎨 Студия картинок / Дом / Открытки", callback_data="as:studio"
+                )
+            ],
+            [
+                InlineKeyboardButton(text="🧠 Моя память", callback_data="as:memory"),
+                InlineKeyboardButton(text="🧹 Новый диалог", callback_data="as:new"),
+            ],
+            [
+                InlineKeyboardButton(text="💰 Бюджет", callback_data="ed:budget"),
+                InlineKeyboardButton(
+                    text="📢 Редакция «25 лет стройки»", callback_data="as:mode:editorial"
+                ),
+            ],
+        ]
+    )
+
+
+def assistant_studio_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🖼 Открытка / Карточка (верт. 2:3)", callback_data="as:img:card"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏠 Дом / Интерьер / Фасад (гориз. 3:2)", callback_data="as:img:home"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎭 Аватарка / Квадрат (1:1)", callback_data="as:img:avatar"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ Переделать моё фото (дом/комната)", callback_data="as:img:edit"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад к помощнику", callback_data="as:mode:assistant")],
+        ]
+    )
+
+
+def assistant_reply_keyboard(reply_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎨 Сделать открытку / картинку", callback_data=f"as:card:{reply_id}"
+                ),
+                InlineKeyboardButton(text="🔊 Озвучить", callback_data=f"as:tts:{reply_id}"),
+            ]
         ]
     )
 
@@ -277,12 +342,29 @@ def build_editorial_router(
     publisher: ChannelPublisher,
     providers: OpenAIProviders,
     bot: Bot,
+    assistant: PersonalAssistantService | None = None,
 ) -> Router:
     router = Router()
+    assistant_svc = assistant or PersonalAssistantService(
+        config=config, budget=budget, providers=providers
+    )
     # R14: Store (action, post_id, expected_base_version_id) per owner chat.
     pending_input: dict[int, tuple[str, int | None, int | None]] = {}
+    # Personal assistant sub-state per owner: None | ("studio", size, hint) | ("edit_wait_photo",) | ("edit_wait_prompt", photo_bytes) | ("mem_add",)
+    assistant_pending: dict[int, tuple[Any, ...]] = {}
     topic_choices: dict[int, list[tuple[str, str]]] = {}
     background_tasks: set[asyncio.Task[Any]] = set()
+
+    def get_bot_mode() -> str:
+        saved = db.get_setting("bot_mode")
+        if saved in ("assistant", "editorial"):
+            return saved
+        return "assistant" if config.default_bot_mode == "assistant" else "editorial"
+
+    def set_bot_mode(mode: str) -> str:
+        clean = "assistant" if mode == "assistant" else "editorial"
+        db.set_setting("bot_mode", clean)
+        return clean
 
     def is_owner_private(user_id: int | None, chat: Any) -> bool:
         """R06: Strictly enforce owner user ID AND private chat with owner."""
@@ -409,22 +491,39 @@ def build_editorial_router(
         )
         await bot.send_message(
             owner_chat,
-            "💰 Оценочный бюджет и модели (v0.1)\n"
+            "💰 Оценочный бюджет и модели\n"
             f"Расход за месяц (оценка): ~${s['monthly_spend_usd']:.2f} / ${s['monthly_limit_usd']:.2f}\n"
             f"Порог предупреждения: ${s['warn_threshold_usd']:.2f}\n"
             f"Текст/Vision: {config.openai_text_model}\n"
             f"Злой редактор: {strict_flag}\n"
             f"Фото OpenAI: {config.openai_image_model_default} (HQ: {config.openai_image_model_hq})\n"
             f"Nano Banana: {nb_flag}\n"
-            f"Речь: {config.openai_stt_model}",
-            reply_markup=main_menu_keyboard(),
+            f"Распознавание речи: {config.openai_stt_model}\n"
+            f"Озвучка (TTS): {config.openai_tts_model} ({config.openai_tts_voice})",
+            reply_markup=(
+                assistant_menu_keyboard() if get_bot_mode() == "assistant" else main_menu_keyboard()
+            ),
         )
 
-    @router.message(Command("start", "menu"))
-    async def cmd_menu(message: types.Message) -> None:
-        uid = message.from_user.id if message.from_user else None
-        if not is_owner_private(uid, message.chat):
-            return
+    async def send_assistant_welcome(target_chat: int) -> None:
+        s = budget.get_summary()
+        mem_cnt = len(assistant_svc.store.list_memories())
+        await bot.send_message(
+            target_chat,
+            "🎙 Личный ИИ-помощник Дмитрия\n"
+            f"Модель: {config.openai_text_model} · Картинки: {config.openai_image_model_hq}\n"
+            f"Бюджет месяца (оценка): ~${s['monthly_spend_usd']:.2f} / ${s['monthly_limit_usd']:.2f} · "
+            f"В памяти: {mem_cnt} заметок\n\n"
+            "Просто пишите, диктуйте голосовое, кидайте фото или PDF/Word:\n"
+            "• 🎉 Поздравления родне и друзьям (сразу 3 живых варианта + открытка по кнопке)\n"
+            "• 🍳 Рецепты, подарки, быт, поиск актуальной инфы в сети\n"
+            "• 📄 Разбор смет, договоров, PDF и фото (подвохи, цифры, готовые письма)\n"
+            "• 🎨 Студия картинок — открытки, дизайн дома по вашему фото, карточки и аватарки ботов\n"
+            "• 🧠 Начните с «Запомни: …» — сохраню навсегда (ДР родни, дела, размеры)",
+            reply_markup=assistant_menu_keyboard(),
+        )
+
+    async def send_editorial_welcome(target_chat: int) -> None:
         summary = budget.get_summary()
         main_flag = "включена" if config.allow_main_channel_publish else "отключена (только тест)"
         prof_note = (
@@ -432,7 +531,8 @@ def build_editorial_router(
             if memory.profile_loaded_from_file
             else "\n⚠️ editorial_profile.json не найден (базовые правила)."
         )
-        await message.answer(
+        await bot.send_message(
+            target_chat,
             "🏗 Редакция «25 лет стройки» (v0.1)\n"
             f"Канал: {config.channel_id} (публикация: {main_flag})\n"
             f"Оценочный бюджет месяца: ~${summary['monthly_spend_usd']:.2f} / ${summary['monthly_limit_usd']:.2f}\n\n"
@@ -442,6 +542,131 @@ def build_editorial_router(
             "• ✍️ Своя мысль — пришлите текст, голос или фото со стройки"
             + prof_note,
             reply_markup=main_menu_keyboard(),
+        )
+
+    async def send_memory_view(target_chat: int) -> None:
+        mems = assistant_svc.store.list_memories()
+        if not mems:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="➕ Добавить заметку", callback_data="as:mem_add")],
+                    [InlineKeyboardButton(text="⬅️ Назад к помощнику", callback_data="as:mode:assistant")],
+                ]
+            )
+            await bot.send_message(
+                target_chat,
+                "🧠 Личная память пока пуста.\n\n"
+                "Нажмите «➕ Добавить заметку» или просто скажите/напишите в чате:\n"
+                "«Запомни: у тёти Лены ДР 14 марта, любит сад и цветы».",
+                reply_markup=kb,
+            )
+            return
+        lines = ["🧠 Личная память Дмитрия (учитывается во всех ответах):"]
+        rows: list[list[InlineKeyboardButton]] = []
+        for item in mems[-15:]:
+            mid = item["id"]
+            txt = str(item.get("text", ""))
+            lines.append(f"• #{mid}: {txt}")
+            rows.append(
+                [InlineKeyboardButton(text=f"🗑 Удалить #{mid}", callback_data=f"as:mem_del:{mid}")]
+            )
+        rows.append([InlineKeyboardButton(text="➕ Добавить заметку", callback_data="as:mem_add")])
+        rows.append([InlineKeyboardButton(text="⬅️ Назад к помощнику", callback_data="as:mode:assistant")])
+        await bot.send_message(
+            target_chat,
+            "\n".join(lines)[:4000],
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    async def send_chunked_reply(
+        target_chat: int, text: str, *, reply_markup: InlineKeyboardMarkup | None = None
+    ) -> None:
+        clean = (text or "").strip() or "Готово."
+        no_preview = LinkPreviewOptions(is_disabled=True)
+        chunks: list[str] = []
+        while len(clean) > 3900:
+            cut = clean.rfind("\n", 0, 3900)
+            if cut < 1500:
+                cut = 3900
+            chunks.append(clean[:cut].strip())
+            clean = clean[cut:].strip()
+        if clean:
+            chunks.append(clean)
+        for idx, chunk in enumerate(chunks):
+            kb = reply_markup if idx == len(chunks) - 1 else None
+            await bot.send_message(
+                target_chat, chunk, reply_markup=kb, link_preview_options=no_preview
+            )
+
+    @router.message(Command("start", "menu"))
+    async def cmd_menu(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        assistant_pending.pop(uid, None)
+        if get_bot_mode() == "assistant":
+            await send_assistant_welcome(config.owner_tg_id)
+        else:
+            await send_editorial_welcome(config.owner_tg_id)
+
+    @router.message(Command("assistant"))
+    async def cmd_assistant(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        pending_input.pop(uid, None)
+        assistant_pending.pop(uid, None)
+        set_bot_mode("assistant")
+        await send_assistant_welcome(config.owner_tg_id)
+
+    @router.message(Command("editorial"))
+    async def cmd_editorial(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        assistant_pending.pop(uid, None)
+        set_bot_mode("editorial")
+        await send_editorial_welcome(config.owner_tg_id)
+
+    @router.message(Command("studio", "image"))
+    async def cmd_studio(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        set_bot_mode("assistant")
+        assistant_pending.pop(uid, None)
+        await bot.send_message(
+            config.owner_tg_id,
+            f"🎨 Студия картинок ({config.openai_image_model_hq})\nВыберите формат или действие:",
+            reply_markup=assistant_studio_keyboard(),
+        )
+
+    @router.message(Command("memory", "remember"))
+    async def cmd_memory(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        set_bot_mode("assistant")
+        await send_memory_view(config.owner_tg_id)
+
+    @router.message(Command("new"))
+    async def cmd_new_dialog(message: types.Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not is_owner_private(uid, message.chat):
+            return
+        assert uid is not None
+        assistant_pending.pop(uid, None)
+        assistant_svc.store.clear_history()
+        set_bot_mode("assistant")
+        await bot.send_message(
+            config.owner_tg_id,
+            "🧹 Контекст диалога очищен (долгая память сохранена). О чём поговорим?",
+            reply_markup=assistant_menu_keyboard(),
         )
 
     @router.message(Command("queue"))
@@ -924,7 +1149,162 @@ def build_editorial_router(
             except Exception as exc:
                 await query.answer(str(exc)[:180], show_alert=True)
 
-    @router.message(F.voice | F.text | F.photo | F.video)
+    @router.callback_query(F.data.startswith("as:"))
+    async def on_assistant_callback(query: types.CallbackQuery) -> None:
+        uid = query.from_user.id if query.from_user else None
+        chat = query.message.chat if query.message else None
+        if not is_owner_private(uid, chat):
+            await query.answer("Доступно только в личном чате владельца.", show_alert=True)
+            return
+        assert uid is not None
+        owner_chat = config.owner_tg_id
+        parts = (query.data or "").split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "mode":
+            target_mode = parts[2] if len(parts) > 2 else "assistant"
+            set_bot_mode(target_mode)
+            pending_input.pop(uid, None)
+            assistant_pending.pop(uid, None)
+            await query.answer()
+            if target_mode == "assistant":
+                await send_assistant_welcome(owner_chat)
+            else:
+                await send_editorial_welcome(owner_chat)
+            return
+
+        if action == "new":
+            assistant_pending.pop(uid, None)
+            assistant_svc.store.clear_history()
+            set_bot_mode("assistant")
+            await query.answer("Новый диалог начат")
+            await bot.send_message(
+                owner_chat,
+                "🧹 Контекст диалога очищен (долгая память сохранена). Слушаю вас!",
+                reply_markup=assistant_menu_keyboard(),
+            )
+            return
+
+        if action == "memory":
+            await query.answer()
+            await send_memory_view(owner_chat)
+            return
+
+        if action == "mem_add":
+            await query.answer()
+            set_bot_mode("assistant")
+            assistant_pending[uid] = ("mem_add",)
+            await bot.send_message(
+                owner_chat,
+                "🧠 Напишите или надиктуйте голосом, что запомнить (например: «У тёти Лены ДР 14 марта, любит дачу и цветы»).",
+            )
+            return
+
+        if action == "mem_del" and len(parts) > 2:
+            try:
+                mid = int(parts[2])
+            except ValueError:
+                await query.answer("Некорректный ID", show_alert=True)
+                return
+            deleted = assistant_svc.store.delete_memory(mid)
+            await query.answer("Удалено" if deleted else "Не найдено")
+            await send_memory_view(owner_chat)
+            return
+
+        if action == "studio":
+            await query.answer()
+            set_bot_mode("assistant")
+            assistant_pending.pop(uid, None)
+            await bot.send_message(
+                owner_chat,
+                f"🎨 Студия картинок ({config.openai_image_model_hq})\n"
+                "Выберите формат — потом просто напишите или надиктуйте идею:",
+                reply_markup=assistant_studio_keyboard(),
+            )
+            return
+
+        if action == "img" and len(parts) > 2:
+            preset = parts[2]
+            set_bot_mode("assistant")
+            await query.answer()
+            if preset == "edit":
+                assistant_pending[uid] = ("edit_wait_photo",)
+                await bot.send_message(
+                    owner_chat,
+                    "✏️ Пришлите фото (комнаты, фасада дома, участка или любую картинку) — "
+                    "сразу с подписью, что поменять, или отдельно фото, а потом голосом/текстом задачу.",
+                )
+                return
+            preset_map = {
+                "card": (
+                    "1024x1536",
+                    "Вертикальная открытка/карточка 2:3, чистый премиальный дизайн",
+                    "🖼 Опишите открытку или карточку (голосом или текстом) — нарисую в вертикальном формате 2:3.",
+                ),
+                "home": (
+                    "1536x1024",
+                    "Горизонтальная архитектурная или интерьерная визуализация 3:2, фотореализм",
+                    "🏠 Опишите комнату, фасад, камин или участок (голосом или текстом) — сделаю фотореалистичный вариант 3:2.",
+                ),
+                "avatar": (
+                    "1024x1024",
+                    "Квадратная аватарка 1:1 с крупным чётким центральным образом без мелкого мусора",
+                    "🎭 Опишите аватарку (для бота «Мяч», «Шарика» или канала) — нарисую квадрат 1:1.",
+                ),
+            }
+            size, hint, prompt_msg = preset_map.get(preset, preset_map["card"])
+            assistant_pending[uid] = ("studio", size, hint)
+            await bot.send_message(owner_chat, prompt_msg)
+            return
+
+        if action == "card" and len(parts) > 2:
+            reply_id = parts[2]
+            await query.answer("Рисую открытку…")
+            await bot.send_message(
+                owner_chat,
+                f"🎨 Рисую открытку / иллюстрацию к ответу ({config.openai_image_model_hq})…",
+            )
+
+            async def _draw_card() -> None:
+                try:
+                    ir, _prompt, warn = await assistant_svc.generate_card_for_reply(reply_id)
+                    await bot.send_photo(
+                        owner_chat,
+                        BufferedInputFile(ir.image_bytes, filename=f"card_{reply_id}.jpg"),
+                        caption=f"🎨 Готово! ({ir.model}, ~${ir.cost_usd:.2f})",
+                    )
+                    if warn:
+                        await bot.send_message(
+                            owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                        )
+                except Exception as exc:
+                    await bot.send_message(owner_chat, f"❌ Не удалось нарисовать картинку: {exc}")
+
+            spawn(_draw_card())
+            return
+
+        if action == "tts" and len(parts) > 2:
+            reply_id = parts[2]
+            await query.answer("Озвучиваю ответ…")
+
+            async def _speak() -> None:
+                try:
+                    audio, warn = await assistant_svc.speak_reply(reply_id)
+                    await bot.send_voice(
+                        owner_chat,
+                        BufferedInputFile(audio.audio_bytes, filename=f"voice_{reply_id}.ogg"),
+                    )
+                    if warn:
+                        await bot.send_message(
+                            owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                        )
+                except Exception as exc:
+                    await bot.send_message(owner_chat, f"❌ Не удалось озвучить ответ: {exc}")
+
+            spawn(_speak())
+            return
+
+    @router.message(F.voice | F.text | F.photo | F.video | F.document)
     async def on_owner_input(message: types.Message) -> None:
         uid = message.from_user.id if message.from_user else None
         if not is_owner_private(uid, message.chat):
@@ -932,16 +1312,198 @@ def build_editorial_router(
         assert uid is not None
         owner_chat = config.owner_tg_id
 
-        # Ignore unknown slash-commands so they never trigger paid post generation!
+        msg_document = getattr(message, "document", None)
+        # Ignore unknown slash-commands so they never trigger paid generation!
         if (
             not message.voice
             and not message.photo
             and not message.video
+            and not msg_document
             and (message.text or "").strip().startswith("/")
         ):
             pending_input.pop(uid, None)
+            assistant_pending.pop(uid, None)
+            if get_bot_mode() == "assistant":
+                await message.answer(
+                    "Неизвестная команда. Доступны /assistant, /studio, /memory, /new, /editorial и /budget.",
+                    reply_markup=assistant_menu_keyboard(),
+                )
+            else:
+                await message.answer(
+                    "Неизвестная команда. Доступны /menu, /queue, /budget и /assistant — все действия по кнопкам ниже.",
+                    reply_markup=main_menu_keyboard(),
+                )
+            return
+
+        # Route to Personal Assistant if active mode is 'assistant' AND no editorial pending_input is waiting
+        if get_bot_mode() == "assistant" and uid not in pending_input:
+            as_state = assistant_pending.pop(uid, None)
+
+            # Fast two-step photo edit: user sent photo without caption -> ask for instructions
+            if as_state and as_state[0] == "edit_wait_photo" and message.photo and not (message.caption or "").strip():
+                try:
+                    config.ensure_dirs()
+                    tmp_path = config.media_dir / f"as_src_{uuid.uuid4().hex[:8]}.jpg"
+                    await bot.download(message.photo[-1].file_id, destination=str(tmp_path))
+                    raw_bytes = tmp_path.read_bytes()
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                    assistant_pending[uid] = ("edit_wait_prompt", raw_bytes)
+                    await message.answer(
+                        "📸 Фото получил! Теперь напишите или надиктуйте голосом, что именно поменять или в каком стиле перерисовать."
+                    )
+                except Exception as exc:
+                    await message.answer(f"❌ Не удалось скачать фото: {exc}")
+                return
+
+            async def _handle_assistant() -> None:
+                try:
+                    user_text = (message.text or message.caption or "").strip()
+                    if message.voice:
+                        buf_path = config.media_dir / f"as_voice_{uuid.uuid4().hex[:8]}.ogg"
+                        config.ensure_dirs()
+                        try:
+                            await bot.download(message.voice.file_id, destination=str(buf_path))
+                            user_text = await service.transcribe_voice(
+                                uid, buf_path.read_bytes(), post_id=None
+                            )
+                        finally:
+                            try:
+                                if buf_path.exists():
+                                    buf_path.unlink()
+                            except OSError:
+                                pass
+                        await bot.send_message(owner_chat, f"🎤 Услышал:\n{user_text}")
+
+                    # Memory add sub-mode
+                    if as_state and as_state[0] == "mem_add":
+                        saved = assistant_svc.store.add_memory(user_text)
+                        await bot.send_message(
+                            owner_chat,
+                            f"🧠 Запомнил (#{saved['id']}):\n«{saved['text']}»",
+                            reply_markup=assistant_menu_keyboard(),
+                        )
+                        return
+
+                    # Download attached photo if any
+                    img_list: list[bytes] = []
+                    if message.photo:
+                        config.ensure_dirs()
+                        p_path = config.media_dir / f"as_img_{uuid.uuid4().hex[:8]}.jpg"
+                        try:
+                            await bot.download(message.photo[-1].file_id, destination=str(p_path))
+                            img_list.append(p_path.read_bytes())
+                        finally:
+                            try:
+                                if p_path.exists():
+                                    p_path.unlink()
+                            except OSError:
+                                pass
+
+                    # Studio image generation sub-mode
+                    if as_state and as_state[0] == "studio":
+                        _, size, hint = as_state
+                        ir, _prompt, warn = await assistant_svc.generate_studio_image(
+                            user_text,
+                            size=str(size),
+                            style_hint=str(hint),
+                            source_image_bytes=img_list[0] if img_list else None,
+                        )
+                        await bot.send_photo(
+                            owner_chat,
+                            BufferedInputFile(ir.image_bytes, filename="studio.jpg"),
+                            caption=f"🎨 Готово! ({ir.model}, ~${ir.cost_usd:.2f})",
+                            reply_markup=assistant_studio_keyboard(),
+                        )
+                        if warn:
+                            await bot.send_message(
+                                owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                            )
+                        return
+
+                    # Studio photo edit sub-mode (photo+caption OR prompt after saved photo)
+                    if as_state and as_state[0] in ("edit_wait_photo", "edit_wait_prompt"):
+                        src_bytes = (
+                            as_state[1]
+                            if as_state[0] == "edit_wait_prompt"
+                            else (img_list[0] if img_list else None)
+                        )
+                        if not src_bytes:
+                            await bot.send_message(
+                                owner_chat,
+                                "⚠️ Не увидел фото. Нажмите «🎨 Студия картинок» → «✏️ Переделать моё фото» и пришлите фотографию.",
+                                reply_markup=assistant_studio_keyboard(),
+                            )
+                            return
+                        ir, _prompt, warn = await assistant_svc.generate_studio_image(
+                            user_text or "Сделай фото аккуратнее и красивее, сохранив реальную геометрию",
+                            source_image_bytes=src_bytes,
+                        )
+                        await bot.send_photo(
+                            owner_chat,
+                            BufferedInputFile(ir.image_bytes, filename="edited.jpg"),
+                            caption=f"✏️ Готово! ({ir.model}, ~${ir.cost_usd:.2f})",
+                            reply_markup=assistant_studio_keyboard(),
+                        )
+                        if warn:
+                            await bot.send_message(
+                                owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                            )
+                        return
+
+                    # Document extraction (PDF, DOCX, TXT, CSV, MD, JSON)
+                    doc_name: str | None = None
+                    doc_text: str | None = None
+                    if msg_document:
+                        doc = msg_document
+                        doc_name = doc.file_name or "document"
+                        if (doc.file_size or 0) > 15 * 1024 * 1024:
+                            await bot.send_message(
+                                owner_chat, "⚠️ Файл больше 15 МБ — пришлите документ поменьше."
+                            )
+                            return
+                        config.ensure_dirs()
+                        d_path = config.media_dir / f"as_doc_{uuid.uuid4().hex[:8]}"
+                        try:
+                            await bot.download(doc.file_id, destination=str(d_path))
+                            doc_bytes = d_path.read_bytes()
+                        finally:
+                            try:
+                                if d_path.exists():
+                                    d_path.unlink()
+                            except OSError:
+                                pass
+                        # If user sent an image as document (uncompressed), pass as Vision image
+                        if (doc.mime_type or "").lower().startswith("image/"):
+                            img_list.append(doc_bytes)
+                            doc_name = None
+                        else:
+                            doc_text = extract_document_text(doc_bytes, doc_name)
+
+                    reply = await assistant_svc.handle_message(
+                        user_text,
+                        image_bytes_list=img_list or None,
+                        doc_name=doc_name,
+                        doc_text=doc_text,
+                    )
+                    kb = assistant_reply_keyboard(reply.reply_id) if reply.reply_id else assistant_menu_keyboard()
+                    await send_chunked_reply(owner_chat, reply.text, reply_markup=kb)
+                    if reply.warning_triggered:
+                        await bot.send_message(
+                            owner_chat, "⚠️ Оценочный расход бюджета превысил порог предупреждения."
+                        )
+                except Exception as exc:
+                    await bot.send_message(owner_chat, f"❌ Ошибка помощника: {exc}")
+
+            await message.answer("⏳ Думаю…")
+            spawn(_handle_assistant())
+            return
+
+        if msg_document and not (message.photo or message.video or message.voice or message.text):
             await message.answer(
-                "Неизвестная команда. Доступны /menu, /queue и /budget — все действия также по кнопкам ниже.",
+                "📄 Разбор PDF/Word документов доступен в режиме «🎙 Личный помощник».",
                 reply_markup=main_menu_keyboard(),
             )
             return
