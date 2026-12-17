@@ -427,9 +427,10 @@ class OpenAIProviders:
         messages: list[dict[str, str]],
         *,
         image_bytes_list: list[bytes] | None = None,
+        pdf_file: tuple[str, bytes] | None = None,
         use_web_search: bool = True,
     ) -> TextResult:
-        """Multi-turn personal assistant chat via Responses API with optional Web Search and Vision."""
+        """Multi-turn personal assistant chat via Responses API with optional Web Search, Vision and native PDF."""
         model = self.config.openai_text_model
         input_items: list[dict[str, Any]] = [
             {"role": "system", "content": self._bound_prompt(system_prompt)}
@@ -442,9 +443,19 @@ class OpenAIProviders:
             role = "assistant" if msg.get("role") == "assistant" else "user"
             txt = self._bound_prompt(str(msg.get("content") or ""))
             is_last_user = idx == len(safe_msgs) - 1 and role == "user"
-            if is_last_user and image_bytes_list:
+            if is_last_user and (image_bytes_list or pdf_file):
                 content: Any = [{"type": "input_text", "text": txt}]
-                for raw_img in image_bytes_list[:3]:
+                if pdf_file:
+                    pdf_name, pdf_bytes = pdf_file
+                    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+                    content.append(
+                        {
+                            "type": "input_file",
+                            "filename": pdf_name or "document.pdf",
+                            "file_data": f"data:application/pdf;base64,{pdf_b64}",
+                        }
+                    )
+                for raw_img in (image_bytes_list or [])[:3]:
                     b64 = base64.b64encode(raw_img).decode("ascii")
                     content.append(
                         {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}

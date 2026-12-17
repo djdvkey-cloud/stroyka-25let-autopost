@@ -35,12 +35,21 @@ class FakeAssistantProviders:
         self.edit_calls: list[dict] = []
         self.tts_calls: list[str] = []
 
-    async def chat(self, system_prompt, messages, *, image_bytes_list=None, use_web_search=True):
+    async def chat(
+        self,
+        system_prompt,
+        messages,
+        *,
+        image_bytes_list=None,
+        pdf_file=None,
+        use_web_search=True,
+    ):
         self.chat_calls.append(
             {
                 "system": system_prompt,
                 "messages": messages,
                 "has_images": bool(image_bytes_list),
+                "pdf_file": pdf_file,
                 "web": use_web_search,
             }
         )
@@ -264,6 +273,19 @@ class PersonalAssistantTests(unittest.IsolatedAsyncioTestCase):
         owner_cb.answer = AsyncMock()
         await dp.propagate_event("callback_query", owner_cb)
         self.assertEqual(self.db.get_setting("bot_mode"), "editorial")
+
+    async def test_native_pdf_passed_without_pypdf_dependency(self) -> None:
+        pdf_sample = b"%PDF-1.4\n%fake-pdf-content\n"
+        rep = await self.assistant.handle_message(
+            "Проверь смету в PDF",
+            doc_name="smeta.pdf",
+            pdf_bytes=pdf_sample,
+        )
+        self.assertTrue(rep.reply_id)
+        self.assertEqual(len(self.providers.chat_calls), 1)
+        call = self.providers.chat_calls[0]
+        self.assertEqual(call["pdf_file"], ("smeta.pdf", pdf_sample))
+        self.assertFalse(call["web"])
 
 
 if __name__ == "__main__":

@@ -282,12 +282,13 @@ class PersonalAssistantService:
         image_bytes_list: list[bytes] | None = None,
         doc_name: str | None = None,
         doc_text: str | None = None,
+        pdf_bytes: bytes | None = None,
         use_web_search: bool = True,
     ) -> AssistantReply:
         raw_text = (user_text or "").strip()
 
         # Pure memory save command (no photo/document attached)
-        if not image_bytes_list and not doc_text:
+        if not image_bytes_list and not doc_text and not pdf_bytes:
             m = MEMORY_TRIGGER_RE.match(raw_text)
             if m:
                 fact = m.group(1).strip()
@@ -304,7 +305,7 @@ class PersonalAssistantService:
             prompt_parts.append(raw_text)
         elif image_bytes_list:
             prompt_parts.append("Посмотри на это фото, подробно разбери что на нём и подскажи, что полезного можно сделать.")
-        elif doc_text:
+        elif doc_text or pdf_bytes:
             prompt_parts.append("Разбери этот документ: суть, важные цифры, риски/подвохи и на что обратить внимание.")
 
         if doc_text:
@@ -323,11 +324,16 @@ class PersonalAssistantService:
             post_id=None,
         )
         try:
+            chat_kwargs: dict[str, Any] = {
+                "image_bytes_list": image_bytes_list,
+                "use_web_search": use_web_search and not doc_text and not pdf_bytes,
+            }
+            if pdf_bytes:
+                chat_kwargs["pdf_file"] = (doc_name or "document.pdf", pdf_bytes)
             tr: TextResult = await self.providers.chat(
                 system_prompt,
                 messages,
-                image_bytes_list=image_bytes_list,
-                use_web_search=use_web_search and not doc_text,
+                **chat_kwargs,
             )
             self.budget.settle(
                 res.operation_id,

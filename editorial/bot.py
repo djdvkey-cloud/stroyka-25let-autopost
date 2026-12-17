@@ -1453,9 +1453,10 @@ def build_editorial_router(
                             )
                         return
 
-                    # Document extraction (PDF, DOCX, TXT, CSV, MD, JSON)
+                    # Document extraction (PDF natively via Responses API, DOCX/TXT/CSV/MD/JSON locally)
                     doc_name: str | None = None
                     doc_text: str | None = None
+                    pdf_bytes: bytes | None = None
                     if msg_document:
                         doc = msg_document
                         doc_name = doc.file_name or "document"
@@ -1476,9 +1477,12 @@ def build_editorial_router(
                             except OSError:
                                 pass
                         # If user sent an image as document (uncompressed), pass as Vision image
-                        if (doc.mime_type or "").lower().startswith("image/"):
+                        mime_l = (doc.mime_type or "").lower()
+                        if mime_l.startswith("image/"):
                             img_list.append(doc_bytes)
                             doc_name = None
+                        elif doc_name.lower().endswith(".pdf") or mime_l == "application/pdf":
+                            pdf_bytes = doc_bytes
                         else:
                             doc_text = extract_document_text(doc_bytes, doc_name)
 
@@ -1487,6 +1491,7 @@ def build_editorial_router(
                         image_bytes_list=img_list or None,
                         doc_name=doc_name,
                         doc_text=doc_text,
+                        pdf_bytes=pdf_bytes,
                     )
                     kb = assistant_reply_keyboard(reply.reply_id) if reply.reply_id else assistant_menu_keyboard()
                     await send_chunked_reply(owner_chat, reply.text, reply_markup=kb)
